@@ -1,0 +1,16 @@
+{
+  "name": "evcod-warp",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "evcod-warp": "./bin/evcod-warp.js"
+  },
+  "scripts": {
+    "start": "node ./bin/evcod-warp.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

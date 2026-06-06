@@ -1,0 +1,327 @@
+import { spawn } from 'node:child_process';
+import { OpencodeServer, delay, normalizeOpencodeMessage } from './opencode-server.js';
+
+const DEFAULT_MODEL = { providerID: 'opencode', modelID: 'big-pickle' };
+const POLL_INTERVAL_MS = 600;
+
+// Orchestrates the "native TUI + conversation intercept" experience for opencode,
+// mirroring HAPI's wrap-don't-rewrite model:
+//   1. spawn a headless `opencode serve`,
+//   2. create (or reuse) one session,
+//   3. spawn the real `opencode attach <url> --session <sid>` TUI in the pane so
+//      the user sees opencode's own interface — not a custom readline,
+//   4. poll that session and mirror its parts (reasoning/text/tool/usage) into the
+//      evcod chat so the web conversation stays in sync,
+//   5. forward chat prompts (evcod relay `turn.requested`) into the same session,
+//      so a message typed in the web chat also appears in the TUI.
+export class OpencodeTuiController {
+  constructor({ core, conversationId, paneId, projectId, cwd = process.cwd(), model = DEFAULT_MODEL, attach = true }) {
+    this.core = core;
+    this.conversationId = conversationId;
+    this.paneId = paneId;
+    this.projectId = projectId;
+    this.cwd = cwd;
+    this.model = model;
+    this.attach = attach;
+    this.server = undefined;
+    this.serverProc = undefined;
+    this.tuiProc = undefined;
+    this.sessionId = undefined;
+    this.session = undefined;
+    this.emitted = new Map(); // partKey -> { messageId, status }
+    this.openByPart = new Map(); // partKey -> evcod message id (for streaming deltas)
+    this.completedMessages = new Set();
+    this.currentTurnId = undefined;
+    this.locked = false;
+    this.stopped = false;
+    this.scheduledTurns = new Set();
+  }
+
+  async start() {
+    if (!this.conversationId) {
+      const conversation = await this.core.createConversation(this.projectId, 'opencode session');
+      this.conversationId = conversation.id;
+    }
+    this.session = await this.core.bindSession({
+      conversationId: this.conversationId,
+      paneId: this.paneId,
+      agentType: 'opencode',
+    });
+    const url = await this.#startServer();
+    this.server = new OpencodeServer(url);
+    await this.server.waitReady();
+    this.sessionId = await this.server.createSession();
+    return { url, sessionId: this.sessionId };
+  }
+
+  async #startServer() {
+    const port = await freePort();
+    const url = `http://127.0.0.1:${port}`;
+    const command = process.env.OPENCODE_BIN ?? 'opencode';
+    this.serverProc = spawn(command, ['serve', '--hostname', '127.0.0.1', '--port', String(port)], {
+      cwd: this.cwd,
+      env: process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    this.serverProc.stdout?.resume();
+    this.serverProc.stderr?.resume();
+    return url;
+  }
+
+  // Print the exact command for the native TUI; the caller (the terminal pane)
+  // runs it so the user sees opencode's own interface attached to our session.
+  attachCommand() {
+    const command = process.env.OPENCODE_BIN ?? 'opencode';
+    return `${command} attach ${this.server.baseUrl} --session ${this.sessionId} --dir ${quote(this.cwd)}`;
+  }
+
+  subscribe() {
+    return this.core.subscribe((event) => void this.#handleEvent(event));
+  }
+
+  // Process any user prompt that landed before we subscribed (the web chat can
+  // auto-start the wrapper and POST the first message before our relay socket is
+  // open, so that turn.requested would otherwise be lost). Dedup by turnId means
+  // the live handler won't re-run a turn we pick up here.
+  async catchUpPending() {
+    const messages = await this.core.listMessages(this.conversationId).catch(() => []);
+    let pending;
+    for (const message of messages) {
+      if (message.role === 'user') pending = message;
+      else if (message.role === 'assistant') pending = undefined;
+    }
+    if (pending) {
+      const turnId = String(pending.turnId ?? pending.id ?? '');
+      if (turnId && !this.scheduledTurns.has(turnId)) {
+        this.scheduledTurns.add(turnId);
+        await this.promptFromChat(String(pending.content ?? ''), turnId, pending.source ?? 'web');
+      }
+    }
+  }
+
+  async #handleEvent(event) {
+    if (!event || event.type !== 'event') return;
+    if (event.payload?.conversationId !== this.conversationId) return;
+    if (event.event === 'turn.requested') {
+      const message = event.payload.message;
+      if (message?.source === 'agent') return;
+      const turnId = String(event.payload.turnId ?? message?.turnId ?? '');
+      if (this.scheduledTurns.has(turnId)) return;
+      this.scheduledTurns.add(turnId);
+      await this.promptFromChat(String(message?.content ?? ''), turnId, String(event.payload.source ?? 'web'));
+    } else if (event.event === 'agent.cancel.requested') {
+      if (this.sessionId) await this.server.abort(this.sessionId);
+    }
+  }
+
+  // A prompt typed in the web chat (or sent from the terminal) goes to the SAME
+  // opencode session, so it shows in the native TUI too, then streams back.
+  async promptFromChat(prompt, turnId, source) {
+    if (!prompt.trim() || this.stopped) return;
+    const owner = source === 'terminal' ? 'terminal' : 'web';
+    this.currentTurnId = turnId || undefined;
+    try {
+      this.session = await this.core.acquireLock(this.session.id, owner, turnId);
+      this.locked = true;
+      await this.server.sendMessage(this.sessionId, prompt, this.model);
+      await this.#drainUntilComplete();
+      await this.core.completeTurn(this.conversationId, turnId, 'completed');
+      this.session = await this.core.releaseLock(this.session.id, owner, 'idle');
+    } catch (error) {
+      await this.#emitError(error instanceof Error ? error.message : String(error));
+      await this.core.completeTurn(this.conversationId, turnId, 'failed').catch(() => undefined);
+      if (this.session) this.session = await this.core.releaseLock(this.session.id, owner, 'error').catch(() => this.session);
+    } finally {
+      this.locked = false;
+      this.currentTurnId = undefined;
+    }
+  }
+
+  // Poll the opencode session and stream every new/changed part into evcod until
+  // the latest assistant message reports time.completed (or we hit the cap).
+  async #drainUntilComplete(maxMs = 180000) {
+    const deadline = Date.now() + maxMs;
+    let settledRounds = 0;
+    while (Date.now() < deadline && !this.stopped) {
+      const messages = await this.server.listMessages(this.sessionId).catch(() => undefined);
+      if (messages) {
+        const done = await this.#syncMessages(messages);
+        if (done) {
+          // One more sync to flush trailing parts, then finish.
+          await delay(POLL_INTERVAL_MS);
+          await this.#syncMessages(await this.server.listMessages(this.sessionId).catch(() => messages));
+          return;
+        }
+        settledRounds = 0;
+      } else {
+        settledRounds += 1;
+        if (settledRounds > 8) return;
+      }
+      await delay(POLL_INTERVAL_MS);
+    }
+  }
+
+  // Continuous background mirror so the chat reflects work even when the user is
+  // driving from the TUI (not via a chat prompt). Runs for the controller's life.
+  async runMirror() {
+    while (!this.stopped) {
+      if (!this.locked) {
+        const messages = await this.server.listMessages(this.sessionId).catch(() => undefined);
+        if (messages) await this.#syncMessages(messages);
+      }
+      await delay(POLL_INTERVAL_MS * 2);
+    }
+  }
+
+  async #syncMessages(messages) {
+    let latestComplete = false;
+    for (const raw of messages) {
+      const info = raw.info ?? raw;
+      const { messageId, role, parts } = normalizeOpencodeMessage(raw);
+      if (role === 'user') continue; // the web chat already shows the user's prompt
+      const messageComplete = Boolean(info.time?.completed);
+      for (const part of parts) {
+        await this.#syncPart(part, messageComplete);
+      }
+      if (messageComplete && info.tokens && !this.completedMessages.has(messageId)) {
+        this.completedMessages.add(messageId);
+        await this.#emitUsage(`${messageId}:usage`, info.tokens);
+      }
+      latestComplete = messageComplete;
+    }
+    return latestComplete;
+  }
+
+  async #syncPart(part, messageComplete) {
+    if (part.kind === 'usage') {
+      // Per-message usage is emitted once from the message-level tokens (with the
+      // richer totals); skip the intermediate step-finish usage parts.
+      return;
+    }
+    if (part.kind === 'tool') {
+      await this.#emitTool(part);
+      return;
+    }
+    // text / reasoning: create once, then append deltas as the text grows.
+    const status = messageComplete ? 'completed' : part.status;
+    const existing = this.openByPart.get(part.partKey);
+    if (!existing) {
+      const saved = await this.core.createAgentMessage(this.conversationId, {
+        role: part.role,
+        kind: part.kind === 'reasoning' ? 'reasoning' : 'text',
+        content: part.text,
+        turnId: this.currentTurnId,
+        status,
+        source: 'agent',
+      });
+      this.openByPart.set(part.partKey, { id: saved.id, length: part.text.length, status });
+      return;
+    }
+    if (part.text.length > existing.length) {
+      const delta = part.text.slice(existing.length);
+      await this.core.appendDelta(this.conversationId, existing.id, delta, status);
+      existing.length = part.text.length;
+      existing.status = status;
+    } else if (status !== existing.status) {
+      await this.core.updateMessage(this.conversationId, existing.id, status);
+      existing.status = status;
+    }
+  }
+
+  async #emitTool(part) {
+    const key = part.partKey;
+    const prev = this.emitted.get(key);
+    const status = part.status === 'completed' || part.status === 'error' ? (part.status === 'error' ? 'failed' : 'completed') : 'running';
+    if (!prev) {
+      const call = await this.core.createAgentMessage(this.conversationId, {
+        role: 'assistant',
+        kind: 'tool_call',
+        content: part.toolName,
+        turnId: this.currentTurnId,
+        status,
+        source: 'agent',
+        payload: { toolCallId: key, toolName: part.toolName, input: part.input },
+      });
+      this.emitted.set(key, { messageId: call.id, status });
+    } else if (prev.status !== status) {
+      await this.core.updateMessage(this.conversationId, prev.messageId, status, {
+        toolName: part.toolName,
+        input: part.input,
+        output: part.output,
+        error: part.error,
+      });
+      prev.status = status;
+    }
+    // Emit a paired tool_result once the tool settles.
+    if ((status === 'completed' || status === 'failed') && !this.emitted.has(`${key}:result`)) {
+      this.emitted.set(`${key}:result`, { status });
+      await this.core.createAgentMessage(this.conversationId, {
+        role: 'assistant',
+        kind: 'tool_result',
+        content: typeof part.output === 'string' ? part.output : JSON.stringify(part.output ?? part.error ?? ''),
+        turnId: this.currentTurnId,
+        status,
+        source: 'agent',
+        payload: { toolCallId: key, toolName: part.toolName, output: part.output, error: part.error },
+      });
+    }
+  }
+
+  async #emitUsage(key, tokens) {
+    if (this.emitted.has(key)) return;
+    this.emitted.set(key, { status: 'completed' });
+    await this.core.createAgentMessage(this.conversationId, {
+      role: 'assistant',
+      kind: 'usage',
+      content: '',
+      turnId: this.currentTurnId,
+      status: 'completed',
+      source: 'agent',
+      payload: {
+        inputTokens: tokens.input ?? 0,
+        outputTokens: tokens.output ?? 0,
+        totalTokens: tokens.total ?? (tokens.input ?? 0) + (tokens.output ?? 0),
+        reasoningTokens: tokens.reasoning,
+        cache: tokens.cache,
+      },
+    });
+  }
+
+  async #emitError(message) {
+    await this.core.createAgentMessage(this.conversationId, {
+      role: 'assistant',
+      kind: 'error',
+      content: message,
+      turnId: this.currentTurnId,
+      status: 'failed',
+      source: 'agent',
+    });
+  }
+
+  async stop() {
+    this.stopped = true;
+    if (this.sessionId) await this.server?.abort(this.sessionId).catch(() => undefined);
+    if (this.tuiProc && !this.tuiProc.killed) this.tuiProc.kill();
+    if (this.serverProc && !this.serverProc.killed) this.serverProc.kill();
+    this.core.close?.();
+  }
+}
+
+function quote(value) {
+  if (/^[A-Za-z0-9_./:\\-]+$/.test(value)) return value;
+  return `"${value.replace(/(["\\])/g, '\\$1')}"`;
+}
+
+// Ask the OS for an ephemeral free port by binding to 0.
+async function freePort() {
+  const net = await import('node:net');
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+}

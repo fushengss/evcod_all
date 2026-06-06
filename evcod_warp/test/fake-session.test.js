@@ -1,0 +1,103 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { FakeBackend } from '../src/backends/fake.js';
+import { SessionController } from '../src/session-controller.js';
+
+test('fake backend emits through controller to CORE bridge facade', async () => {
+  const calls = [];
+  const core = {
+    async createConversation() {
+      return { id: 'c1' };
+    },
+    async bindSession() {
+      return { id: 's1', conversationId: 'c1', lockVersion: 0 };
+    },
+    subscribe() {},
+    async sendUserMessage() {
+      return { messages: [{ id: 'u1', turnId: 't1', content: 'hello' }] };
+    },
+    async acquireLock() {
+      calls.push(['lock']);
+      return { id: 's1', conversationId: 'c1', lockVersion: 1 };
+    },
+    async createAgentMessage(conversationId, message) {
+      calls.push(['message', message.kind]);
+      return { id: `m${calls.length}`, conversationId, ...message };
+    },
+    async appendDelta(_conversationId, messageId, delta, status) {
+      calls.push(['delta', messageId, delta, status]);
+      return {};
+    },
+    async completeTurn(_conversationId, turnId, status) {
+      calls.push(['complete', turnId, status]);
+      return {};
+    },
+    async releaseLock() {
+      calls.push(['release']);
+      return { id: 's1', conversationId: 'c1', lockVersion: 2 };
+    },
+    close() {},
+  };
+  const controller = new SessionController({ core, backend: new FakeBackend(), agentType: 'fake' });
+  await controller.start();
+  await controller.promptFromTerminal('hello');
+  assert(calls.some((call) => call[0] === 'lock'));
+  assert(calls.some((call) => call[0] === 'message' && call[1] === 'text'));
+  assert(calls.some((call) => call[0] === 'message' && call[1] === 'usage'));
+  assert(calls.some((call) => call[0] === 'complete' && call[2] === 'completed'));
+});
+
+test('controller ignores relay echo for terminal-origin turns', async () => {
+  let prompts = 0;
+  const core = {
+    async createConversation() {
+      return { id: 'c1' };
+    },
+    async bindSession() {
+      return { id: 's1', conversationId: 'c1', lockVersion: 0 };
+    },
+    async sendUserMessage() {
+      return { messages: [{ id: 'u1', turnId: 't1', content: 'hello', source: 'terminal' }] };
+    },
+    async acquireLock() {
+      return { id: 's1', conversationId: 'c1', lockVersion: 1 };
+    },
+    async createAgentMessage(conversationId, message) {
+      return { id: 'm1', conversationId, ...message };
+    },
+    async appendDelta() {
+      return {};
+    },
+    async completeTurn() {
+      return {};
+    },
+    async releaseLock() {
+      return { id: 's1', conversationId: 'c1', lockVersion: 2 };
+    },
+    close() {},
+  };
+  const backend = {
+    async initialize(context) {
+      this.context = context;
+    },
+    async newSession() {},
+    async prompt() {
+      prompts++;
+      await this.context.emit({ kind: 'text', content: 'ok', status: 'streaming' });
+    },
+    async cancelPrompt() {},
+    async disconnect() {},
+  };
+  const controller = new SessionController({ core, backend, agentType: 'fake' });
+  await controller.start();
+  await Promise.all([
+    controller.promptFromTerminal('hello'),
+    controller.handleEvent({
+      type: 'event',
+      event: 'turn.requested',
+      payload: { conversationId: 'c1', turnId: 't1', source: 'terminal', message: { content: 'hello', source: 'terminal' } },
+    }),
+  ]);
+
+  assert.equal(prompts, 1);
+});
