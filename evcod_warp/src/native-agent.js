@@ -28,6 +28,8 @@ export class NativeAgentController {
     this.env = env;
     this.spawnImpl = spawnImpl;
     this.scheduledTurns = new Set();
+    this.pendingWebEchoes = new Map();
+    this.pendingWebEchoTurns = new Map();
     this.emitted = new Map();
     this.lastKnownSize = 0;
     this.lastMessageCount = 0;
@@ -122,7 +124,7 @@ export class NativeAgentController {
       if (message.role === 'user') pending = message;
       else if (message.role === 'assistant') pending = undefined;
     }
-    if (!pending || pending.source === 'agent') return;
+    if (!pending || pending.source === 'agent' || pending.source === 'terminal') return;
     const turnId = String(pending.turnId ?? pending.id ?? '');
     if (turnId) await this.enqueuePrompt(String(pending.content ?? ''), turnId, pending.source ?? 'web');
   }
@@ -132,9 +134,10 @@ export class NativeAgentController {
     if (event.payload?.conversationId !== this.conversationId) return;
     if (event.event === 'turn.requested') {
       const message = event.payload.message;
-      if (message?.source === 'agent') return;
+      const source = String(event.payload.source ?? message?.source ?? 'web');
+      if (message?.source === 'agent' || source === 'agent' || source === 'terminal') return;
       const turnId = String(event.payload.turnId ?? message?.turnId ?? '');
-      await this.enqueuePrompt(String(message?.content ?? ''), turnId, String(event.payload.source ?? message?.source ?? 'web'));
+      await this.enqueuePrompt(String(message?.content ?? ''), turnId, source);
     } else if (event.event === 'agent.cancel.requested') {
       await this.#completeActiveTurn('failed').catch(() => undefined);
     }
@@ -143,6 +146,13 @@ export class NativeAgentController {
   async enqueuePrompt(prompt, turnId, source) {
     if (!turnId || this.scheduledTurns.has(turnId)) return;
     this.scheduledTurns.add(turnId);
+    if (source !== 'terminal') {
+      const normalized = normalizePrompt(prompt);
+      if (normalized) {
+        this.pendingWebEchoTurns.set(turnId, normalized);
+        incrementCount(this.pendingWebEchoes, normalized);
+      }
+    }
     await this.promptFromChat(prompt, turnId, source);
   }
 
@@ -243,9 +253,45 @@ export class NativeAgentController {
       const partKey = messageKey(message);
       if (this.emitted.has(partKey)) continue;
       this.emitted.set(partKey, true);
+      if (message.role === 'user') {
+        await this.#emitUserMessage(message);
+        continue;
+      }
       await this.#emitMessage(message);
       if (message.finalizesTurn) await this.#completeActiveTurn('completed');
     }
+  }
+
+  async #emitUserMessage(message) {
+    const content = String(message.content ?? '');
+    const normalized = normalizePrompt(content);
+    if (!normalized) return;
+    if (this.#consumePendingWebEcho(normalized)) return;
+    const result = await this.core.sendUserMessage(this.conversationId, content, 'terminal');
+    const saved = result?.messages?.[0];
+    this.activeTurnId = String(saved?.turnId ?? saved?.id ?? '') || undefined;
+    this.activeOwner = 'terminal';
+    if (this.session && this.activeTurnId) {
+      this.session = await this.core.acquireLock(this.session.id, 'terminal', this.activeTurnId).catch(() => this.session);
+    }
+  }
+
+  #consumePendingWebEcho(normalized) {
+    if (!decrementCount(this.pendingWebEchoes, normalized)) return false;
+    for (const [turnId, prompt] of this.pendingWebEchoTurns) {
+      if (prompt === normalized) {
+        this.pendingWebEchoTurns.delete(turnId);
+        break;
+      }
+    }
+    return true;
+  }
+
+  #forgetPendingWebEcho(turnId) {
+    const normalized = this.pendingWebEchoTurns.get(turnId);
+    if (!normalized) return;
+    this.pendingWebEchoTurns.delete(turnId);
+    decrementCount(this.pendingWebEchoes, normalized);
   }
 
   async #emitMessage(message) {
@@ -267,6 +313,7 @@ export class NativeAgentController {
     const owner = this.activeOwner ?? 'web';
     this.activeTurnId = undefined;
     this.activeOwner = undefined;
+    this.#forgetPendingWebEcho(turnId);
     await this.core.completeTurn(this.conversationId, turnId, status).catch(() => undefined);
     if (this.session) {
       this.session = await this.core.releaseLock(this.session.id, owner, status === 'completed' ? 'idle' : 'error').catch(() => this.session);
@@ -429,6 +476,23 @@ function messageKey(message) {
   const toolCallId = payload.toolCallId ?? payload.call_id ?? payload.id;
   if (toolCallId) return `${message.kind}:${toolCallId}`;
   return `${message.kind ?? 'text'}:${JSON.stringify([message.content ?? '', payload]).slice(0, 500)}`;
+}
+
+function normalizePrompt(value) {
+  return String(value ?? '').replace(/\r\n/g, '\n').trim();
+}
+
+function incrementCount(map, key) {
+  if (!key) return;
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+function decrementCount(map, key) {
+  const count = map.get(key) ?? 0;
+  if (count <= 0) return false;
+  if (count === 1) map.delete(key);
+  else map.set(key, count - 1);
+  return true;
 }
 
 function delay(ms) {

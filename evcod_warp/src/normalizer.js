@@ -61,7 +61,8 @@ function stringifyContent(value) {
 // Parse one line from a Claude Code session transcript (~/.claude/projects/<cwd>/<id>.jsonl).
 // Transcript lines are complete (not token-streamed): assistant lines carry content
 // blocks; tool results arrive as user-role lines with tool_result blocks; plain
-// string user content is the human prompt (already shown in chat) and is skipped.
+// string user content is the native TUI prompt and is mirrored as a terminal
+// user message unless the controller recognizes it as a web-injected prompt.
 export function normalizeClaudeTranscriptLine(line) {
   if (!line || typeof line !== 'object') return [];
   const content = line.message?.content;
@@ -70,8 +71,32 @@ export function normalizeClaudeTranscriptLine(line) {
     if (typeof content === 'string' && content) return [{ kind: 'text', content, status: 'completed', payload: line }];
     return [];
   }
-  if (line.type === 'user' && Array.isArray(content)) {
-    return flattenClaudeContent(content).filter((message) => message.kind === 'tool_result');
+  if (line.type === 'user') {
+    if (typeof content === 'string' && content.trim()) {
+      return [{
+        role: 'user',
+        kind: 'text',
+        content,
+        status: 'completed',
+        payload: line,
+        key: `claude:user:${line.uuid ?? line.promptId ?? line.timestamp ?? content.slice(0, 40)}`,
+      }];
+    }
+    if (Array.isArray(content)) {
+      const toolResults = flattenClaudeContent(content).filter((message) => message.kind === 'tool_result');
+      if (toolResults.length > 0) return toolResults;
+      const text = content.map((block) => block.text ?? block.content?.text ?? '').filter(Boolean).join('\n');
+      return text
+        ? [{
+            role: 'user',
+            kind: 'text',
+            content: text,
+            status: 'completed',
+            payload: line,
+            key: `claude:user:${line.uuid ?? line.promptId ?? line.timestamp ?? text.slice(0, 40)}`,
+          }]
+        : [];
+    }
   }
   if (line.type === 'result') {
     return [{ kind: 'usage', status: 'completed', payload: line.usage ?? line, finalizesTurn: true, key: `claude:result:${line.uuid ?? line.sessionId ?? line.timestamp ?? ''}` }];
@@ -131,6 +156,19 @@ export function normalizeCodexTranscriptLine(line) {
     const usage = payload.info?.last_token_usage ?? payload.info?.total_token_usage ?? payload.info ?? payload;
     return [{ kind: 'usage', status: 'completed', payload: usage, key: `codex:usage:${line.timestamp ?? JSON.stringify(usage).slice(0, 80)}` }];
   }
+  if (line.type === 'event_msg' && type === 'user_message') {
+    const content = codexUserMessageText(payload);
+    return content.trim()
+      ? [{
+          role: 'user',
+          kind: 'text',
+          content,
+          status: 'completed',
+          payload,
+          key: `codex:user:${payload.id ?? line.timestamp ?? content.slice(0, 40)}`,
+        }]
+      : [];
+  }
   if (line.type === 'event_msg' && type === 'task_complete') {
     return [{ kind: 'usage', status: 'completed', payload, finalizesTurn: true, key: `codex:task_complete:${payload.turn_id ?? line.timestamp ?? ''}` }];
   }
@@ -138,6 +176,18 @@ export function normalizeCodexTranscriptLine(line) {
     return [{ kind: 'error', content: String(payload.message ?? 'codex error'), status: 'failed', payload, finalizesTurn: true }];
   }
   return [];
+}
+
+function codexUserMessageText(payload) {
+  if (payload.message != null) return String(payload.message);
+  if (payload.text != null) return String(payload.text);
+  if (Array.isArray(payload.text_elements)) {
+    return payload.text_elements
+      .map((part) => (typeof part === 'string' ? part : part.text ?? part.content ?? part.message ?? ''))
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
 }
 
 // Parse one JSONL record from Qwen Code transcripts

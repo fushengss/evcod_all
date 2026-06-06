@@ -52,6 +52,15 @@ test('normalizes Codex events', () => {
 });
 
 test('normalizes Claude transcript assistant, tool result, and usage records', () => {
+  const user = normalizeClaudeTranscriptLine({
+    type: 'user',
+    uuid: 'user-1',
+    message: { role: 'user', content: 'typed in claude tui' },
+  });
+  assert.equal(user[0].role, 'user');
+  assert.equal(user[0].kind, 'text');
+  assert.equal(user[0].content, 'typed in claude tui');
+
   const assistant = normalizeClaudeTranscriptLine({
     type: 'assistant',
     message: {
@@ -79,6 +88,15 @@ test('normalizes Claude transcript assistant, tool result, and usage records', (
 });
 
 test('normalizes Codex rollout transcript records', () => {
+  const user = normalizeCodexTranscriptLine({
+    type: 'event_msg',
+    timestamp: 'u1',
+    payload: { type: 'user_message', message: 'typed in codex tui', images: [], local_images: [], text_elements: [] },
+  });
+  assert.equal(user[0].role, 'user');
+  assert.equal(user[0].kind, 'text');
+  assert.equal(user[0].content, 'typed in codex tui');
+
   const text = normalizeCodexTranscriptLine({
     type: 'response_item',
     timestamp: 't1',
