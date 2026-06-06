@@ -155,6 +155,13 @@ try {
   await expect(page.getByText('No messages')).toBeVisible();
   await expect(page.getByText('Fake fake received: pane-a-sync')).toHaveCount(0);
 
+  const panesAfterRefresh = await api('/api/terminal/panes');
+  const refreshedPaneB = panesAfterRefresh.find((pane) => pane.id === paneB.id);
+  assert(refreshedPaneB, 'pane B still exists after refreshing state');
+  const sessionsForFakeConversation = await api(`/api/agent/sessions?conversationId=${encodeURIComponent(fakeConversation.id)}`);
+  assert(sessionsForFakeConversation.length === 1, 'fake conversation keeps a single bound session');
+  assert(sessionsForFakeConversation[0].paneId === paneA.id, 'fake conversation remains bound to pane A only');
+
   const parserConversation = await api('/api/conversations', {
     method: 'POST',
     body: JSON.stringify({ projectId: project.id, title: 'Parser fixture' }),

@@ -100,8 +100,9 @@ function App() {
       }
 
       const projectPanes = projectId ? paneList.filter((pane) => pane.projectId === projectId) : paneList;
-      const nextPaneId = activePaneId && projectPanes.some((pane) => pane.id === activePaneId) ? activePaneId : projectPanes[0]?.id;
-      if (nextPaneId !== activePaneId) setActivePane(nextPaneId);
+      const currentPaneId = useAppStore.getState().activePaneId;
+      const nextPaneId = currentPaneId && projectPanes.some((pane) => pane.id === currentPaneId) ? currentPaneId : projectPanes[0]?.id;
+      if (nextPaneId !== currentPaneId) setActivePane(nextPaneId);
 
       for (const session of sessionList) {
         if (session.paneId && conversationList.some((conversation) => conversation.id === session.conversationId)) {
@@ -109,9 +110,9 @@ function App() {
         }
       }
 
-      const nextPaneConversationId = nextPaneId ? useAppStore.getState().paneViews[nextPaneId]?.conversationId : undefined;
-      if (nextPaneConversationId && conversationList.some((item) => item.id === nextPaneConversationId)) {
-        setActiveConversation(nextPaneConversationId);
+      const activePaneAfterSync = useAppStore.getState().activePaneId;
+      if (activePaneAfterSync) {
+        setActivePane(activePaneAfterSync);
       } else if (!nextPaneId && activeConversationId && !conversationList.some((item) => item.id === activeConversationId)) {
         setActiveConversation(conversationList[0]?.id);
       }
