@@ -1,0 +1,85 @@
+import { readFile } from 'node:fs/promises';
+import { chromium } from '@playwright/test';
+
+const keyPath = new URL('../../.tmp/e2e-key.txt', import.meta.url);
+const apiKey = (process.env.EVCOD_API_KEY ?? (await readFile(keyPath, 'utf8'))).trim();
+const coreBase = process.env.EVCOD_CORE_URL ?? 'http://127.0.0.1:10065';
+const webBase = process.env.EVCOD_WEB_URL ?? 'http://127.0.0.1:10066';
+
+const browser = await chromium.launch({ channel: 'chrome', headless: true });
+const page = await browser.newPage({ viewport: { width: 1440, height: 920 } });
+
+await page.addInitScript(({ key, endpoint }) => {
+  localStorage.setItem(
+    'evcod-webui',
+    JSON.stringify({
+      state: {
+        connections: [
+          {
+            id: 'local',
+            alias: 'Local core',
+            endpoint,
+            apiKey: key,
+          },
+        ],
+        activeCoreId: 'local',
+        mode: 'terminal',
+      },
+      version: 0,
+    }),
+  );
+}, { key: apiKey, endpoint: coreBase });
+
+await page.goto(webBase, { waitUntil: 'domcontentloaded' });
+await page.getByText('Remote Terminal').waitFor({ timeout: 10_000 });
+await page.getByText('E2E Project').first().waitFor({ timeout: 10_000 });
+await page.getByText(/Live stream connected|Connected/).first().waitFor({ timeout: 10_000 });
+const panesBeforeCreate = await fetch(`${coreBase}/api/terminal/panes`, {
+  headers: { authorization: `Bearer ${apiKey}` },
+}).then((response) => response.json());
+const existingPaneIds = new Set(panesBeforeCreate.map((pane) => pane.id));
+await page.getByRole('button', { name: /New pane/i }).click();
+await page.locator('.terminal-host .xterm').waitFor({ timeout: 10_000 });
+let createdPane;
+const createDeadline = Date.now() + 10_000;
+while (Date.now() < createDeadline && !createdPane) {
+  const panesAfterCreate = await fetch(`${coreBase}/api/terminal/panes`, {
+    headers: { authorization: `Bearer ${apiKey}` },
+  }).then((response) => response.json());
+  createdPane = panesAfterCreate.find((pane) => !existingPaneIds.has(pane.id));
+  if (!createdPane) await new Promise((resolve) => setTimeout(resolve, 250));
+}
+if (!createdPane) {
+  throw new Error('No terminal pane was created by the Web UI');
+}
+
+await fetch(`${coreBase}/api/terminal/panes/${createdPane.id}/input`, {
+  method: 'POST',
+  headers: {
+    authorization: `Bearer ${apiKey}`,
+    'content-type': 'application/json',
+  },
+  body: JSON.stringify({ data: 'echo EVCOD_WEB_TERMINAL_OK\r', encoding: 'utf8' }),
+});
+
+await page.waitForFunction(
+  () => document.querySelector('.terminal-host .xterm-rows')?.textContent?.includes('EVCOD_WEB_TERMINAL_OK'),
+  undefined,
+  { timeout: 10_000 },
+);
+
+await browser.close();
+
+const panes = await fetch(`${coreBase}/api/terminal/panes`, {
+  headers: { authorization: `Bearer ${apiKey}` },
+}).then((response) => response.json());
+await Promise.all(
+  panes.map((pane) =>
+    fetch(`${coreBase}/api/terminal/panes/${pane.id}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${apiKey}` },
+    }).catch(() => undefined),
+  ),
+);
+
+console.log('webui smoke ok');

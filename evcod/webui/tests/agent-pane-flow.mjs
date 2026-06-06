@@ -1,0 +1,190 @@
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium, expect } from '@playwright/test';
+
+const keyPath = new URL('../../.tmp/e2e-key.txt', import.meta.url);
+const apiKey = (process.env.EVCOD_API_KEY ?? (await readFile(keyPath, 'utf8'))).trim();
+const coreBase = process.env.EVCOD_CORE_URL ?? 'http://127.0.0.1:10065';
+const webBase = process.env.EVCOD_WEB_URL ?? 'http://127.0.0.1:10066';
+const projectRoot = resolve(fileURLToPath(new URL(`../../.tmp/agent-pane-flow-${Date.now()}`, import.meta.url)));
+const headers = { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' };
+
+function assert(condition, message) {
+  if (!condition) throw new Error(`ASSERT FAILED: ${message}`);
+}
+
+async function api(path, init = {}) {
+  const response = await fetch(`${coreBase}${path}`, {
+    ...init,
+    headers: { ...headers, ...(init.headers ?? {}) },
+  });
+  if (!response.ok) throw new Error(`${path} -> ${response.status} ${await response.text()}`);
+  return response.status === 204 ? null : response.json();
+}
+
+async function waitForNewPane(beforeIds) {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const panes = await api('/api/terminal/panes');
+    const pane = panes.find((item) => !beforeIds.has(item.id));
+    if (pane) return pane;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+  }
+  throw new Error('Timed out waiting for new pane');
+}
+
+async function waitForPaneText(paneId, expected) {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const snapshot = await api(`/api/terminal/panes/${paneId}/snapshot`);
+    const text = Buffer.from(snapshot.data, snapshot.encoding).toString('utf8');
+    if (text.includes(expected)) return text;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+  }
+  throw new Error(`Timed out waiting for terminal text: ${expected}`);
+}
+
+let browser;
+const paneIds = [];
+let projectId;
+
+try {
+  await mkdir(projectRoot, { recursive: true });
+  await writeFile(resolve(projectRoot, 'README.md'), '# Agent pane flow\n', 'utf8');
+  const project = await api('/api/projects', {
+    method: 'POST',
+    body: JSON.stringify({ name: 'Agent Pane Flow', path: projectRoot }),
+  });
+  projectId = project.id;
+
+  browser = await chromium.launch({ channel: 'chrome', headless: true });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 920 } });
+  page.setDefaultTimeout(20_000);
+  const pageErrors = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  await page.addInitScript(({ key, endpoint, activeProjectId }) => {
+    localStorage.setItem(
+      'evcod-webui',
+      JSON.stringify({
+        state: {
+          connections: [{ id: 'local', alias: 'Local core', endpoint, apiKey: key }],
+          activeCoreId: 'local',
+          activeProjectId,
+          mode: 'terminal',
+          paneViews: {},
+        },
+        version: 0,
+      }),
+    );
+  }, { key: apiKey, endpoint: coreBase, activeProjectId: project.id });
+
+  await page.goto(webBase, { waitUntil: 'domcontentloaded' });
+  await page.locator('.samuxy-shell').waitFor();
+  await page.getByText('Agent Pane Flow').first().click();
+
+  const beforeFirst = new Set((await api('/api/terminal/panes')).map((pane) => pane.id));
+  await page.getByRole('button', { name: /New pane/i }).click();
+  const paneA = await waitForNewPane(beforeFirst);
+  paneIds.push(paneA.id);
+  await page.locator('.terminal-host .xterm').waitFor();
+
+  const beforeSecond = new Set((await api('/api/terminal/panes')).map((pane) => pane.id));
+  await page.getByRole('button', { name: /New pane/i }).click();
+  const paneB = await waitForNewPane(beforeSecond);
+  paneIds.push(paneB.id);
+
+  await api(`/api/terminal/panes/${paneB.id}/input`, {
+    method: 'POST',
+    body: JSON.stringify({ data: 'echo PANE_B_TERMINAL_OK\r', encoding: 'utf8' }),
+  });
+  await page.waitForFunction(
+    () => document.querySelector('.terminal-host .xterm-rows')?.textContent?.includes('PANE_B_TERMINAL_OK'),
+    undefined,
+    { timeout: 15_000 },
+  );
+
+  await page.locator('.term-tab-main').nth(0).click();
+  await page.locator('.title-actions').getByRole('button', { name: /^Chat$/ }).click();
+  await expect(page.getByText('No messages')).toBeVisible();
+  await page.getByRole('button', { name: /Start/i }).click();
+  await waitForPaneText(paneA.id, 'evcod-warp fake bound to conversation');
+  await expect(page.locator('.agent-state')).toContainText(/fake \/ idle|fake \/ running/);
+  await page.getByRole('textbox', { name: 'Send a prompt' }).fill('pane-a-sync');
+  await page.getByRole('button', { name: /^Send$/ }).click();
+  await page.getByText('Fake fake received: pane-a-sync').waitFor();
+
+  await page.locator('.title-actions').getByRole('button', { name: /^Terminal$/ }).click();
+  await page.waitForFunction(
+    () => document.querySelector('.terminal-host .xterm-rows')?.textContent?.includes('evcod-warp fake bound to conversation'),
+    undefined,
+    { timeout: 15_000 },
+  );
+  await page.locator('.term-tab-main').nth(1).click();
+  await expect(page.getByText('Remote Terminal').first()).toBeVisible();
+  await page.locator('.title-actions').getByRole('button', { name: /^Chat$/ }).click();
+  await expect(page.getByText('No messages')).toBeVisible();
+  await expect(page.getByText('Fake fake received: pane-a-sync')).toHaveCount(0);
+
+  const parserConversation = await api('/api/conversations', {
+    method: 'POST',
+    body: JSON.stringify({ projectId: project.id, title: 'Parser fixture' }),
+  });
+  await api('/api/agent/sessions', {
+    method: 'POST',
+    body: JSON.stringify({ conversationId: parserConversation.id, paneId: paneB.id, agentType: 'fake' }),
+  });
+  await api(`/api/conversations/${parserConversation.id}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: 'parser user', source: 'web' }),
+  });
+  await api(`/api/conversations/${parserConversation.id}/agent/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ role: 'assistant', kind: 'reasoning', content: 'inspect file then answer', status: 'completed', source: 'agent' }),
+  });
+  await api(`/api/conversations/${parserConversation.id}/agent/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      role: 'assistant',
+      kind: 'tool_call',
+      content: 'ReadFile',
+      status: 'running',
+      source: 'agent',
+      payload: { toolCallId: 'tool-1', toolName: 'ReadFile', input: { path: 'README.md' } },
+    }),
+  });
+  await api(`/api/conversations/${parserConversation.id}/agent/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      role: 'assistant',
+      kind: 'tool_result',
+      content: 'done',
+      status: 'completed',
+      source: 'agent',
+      payload: { toolCallId: 'tool-1', toolName: 'ReadFile', output: 'file body' },
+    }),
+  });
+  await api(`/api/conversations/${parserConversation.id}/agent/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ role: 'assistant', kind: 'usage', content: '', status: 'completed', source: 'agent', payload: { inputTokens: 2, outputTokens: 3 } }),
+  });
+
+  await page.getByRole('button', { name: 'Sync' }).click();
+  await page.getByRole('button', { name: /Parser fixture/ }).click();
+  await page.getByText('Thinking').first().waitFor();
+  await page.getByText('ReadFile').first().waitFor();
+  await page.getByText('Input').first().waitFor();
+  await page.getByText('Output').first().waitFor();
+  await page.getByText('5 tokens').first().waitFor();
+
+  if (pageErrors.length > 0) throw new Error(`Browser page errors: ${pageErrors.join('; ')}`);
+  console.log('agent pane flow ok');
+} finally {
+  for (const paneId of paneIds) {
+    await api(`/api/terminal/panes/${paneId}`, { method: 'DELETE' }).catch(() => {});
+  }
+  if (projectId) {
+    await api(`/api/projects/${projectId}`, { method: 'DELETE' }).catch(() => {});
+  }
+  await browser?.close().catch(() => {});
+}

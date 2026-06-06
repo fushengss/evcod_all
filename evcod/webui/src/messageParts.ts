@@ -1,0 +1,117 @@
+import type { ChatMessage } from './types';
+
+type JsonRecord = Record<string, unknown>;
+
+export type ThinkingDisplay = {
+  text: string;
+  status: 'thinking' | 'done';
+  subject: string;
+};
+
+export type ToolDisplay = {
+  id: string;
+  name: string;
+  status: string;
+  input?: unknown;
+  output?: unknown;
+  error?: unknown;
+  raw?: unknown;
+};
+
+export type UsageDisplay = {
+  input?: number;
+  output?: number;
+  total?: number;
+  label: string;
+  raw?: unknown;
+};
+
+export function isThinkingMessage(message: ChatMessage) {
+  return message.kind === 'reasoning' || message.kind === 'thinking' || message.kind === 'thought';
+}
+
+export function parseThinking(message: ChatMessage): ThinkingDisplay {
+  const payload = asRecord(message.payload);
+  const update = nestedUpdate(payload);
+  const subject = stringValue(update?.subject) ?? stringValue(update?.title) ?? stringValue(payload?.subject) ?? 'Thinking';
+  return {
+    text: message.content,
+    status: message.status === 'streaming' ? 'thinking' : 'done',
+    subject,
+  };
+}
+
+export function parseTool(message: ChatMessage): ToolDisplay {
+  const payload = asRecord(message.payload);
+  const update = nestedUpdate(payload) ?? payload;
+  const content = asRecord(update?.content);
+  const id =
+    stringValue(message.payload?.toolCallId) ??
+    stringValue(update?.toolCallId) ??
+    stringValue(update?.tool_call_id) ??
+    stringValue(content?.toolCallId) ??
+    stringValue(content?.tool_call_id) ??
+    stringValue(update?.id) ??
+    message.id;
+  const name =
+    stringValue(message.payload?.toolName) ??
+    stringValue(update?.toolName) ??
+    stringValue(update?.name) ??
+    stringValue(update?.title) ??
+    stringValue(update?.kind) ??
+    stringValue(content?.name) ??
+    message.content;
+  const output = pickFirst(update?.output, update?.result, content?.output, content?.result, message.kind === 'tool_result' ? message.content : undefined);
+  const input = pickFirst(update?.input, update?.arguments, update?.params, content?.input, message.payload?.input);
+  const error = pickFirst(update?.error, content?.error, message.status === 'failed' ? message.content : undefined);
+  return {
+    id,
+    name: name || 'tool',
+    status: stringValue(update?.status) ?? stringValue(update?.state) ?? message.status ?? (message.kind === 'tool_result' ? 'completed' : 'running'),
+    input,
+    output,
+    error,
+    raw: message.payload,
+  };
+}
+
+export function parseUsage(message: ChatMessage): UsageDisplay {
+  const payload = asRecord(message.payload) ?? {};
+  const update = nestedUpdate(payload) ?? payload;
+  const input = numberValue(update.inputTokens) ?? numberValue(update.input_tokens) ?? numberValue(update.prompt_tokens);
+  const output = numberValue(update.outputTokens) ?? numberValue(update.output_tokens) ?? numberValue(update.completion_tokens);
+  const total = numberValue(update.totalTokens) ?? numberValue(update.total_tokens) ?? (input !== undefined || output !== undefined ? (input ?? 0) + (output ?? 0) : undefined);
+  const label = total !== undefined ? `${total} tokens` : 'Usage';
+  return { input, output, total, label, raw: message.payload };
+}
+
+export function compactJson(value: unknown): string {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function nestedUpdate(payload?: JsonRecord) {
+  if (!payload) return undefined;
+  return asRecord(payload.update) ?? asRecord(asRecord(payload.params)?.update) ?? asRecord(asRecord(payload.content)?.update);
+}
+
+function asRecord(value: unknown): JsonRecord | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as JsonRecord) : undefined;
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function numberValue(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function pickFirst(...values: unknown[]) {
+  return values.find((value) => value !== undefined && value !== null && value !== '');
+}

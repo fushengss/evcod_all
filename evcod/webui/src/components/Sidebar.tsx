@@ -1,0 +1,265 @@
+import { useEffect, useState } from 'react';
+import {
+  Bot,
+  Folder,
+  KeyRound,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plug,
+  Plus,
+  Server,
+  Settings,
+  TerminalSquare,
+  Trash2,
+} from 'lucide-react';
+import { CoreApi } from '../api';
+import { useAppStore } from '../store';
+import { cx, formatDateTime } from '../lib';
+import { confirmDialog, toast, toastError } from '../feedback';
+import type { Conversation, Project } from '../types';
+import { DirectoryPicker } from './DirectoryPicker';
+
+export function Sidebar(props: {
+  railExpanded: boolean;
+  api?: CoreApi;
+  activeCoreId?: string;
+  activeProjectId?: string;
+  activeConversationId?: string;
+  projects: Project[];
+  conversations: Conversation[];
+  onCore: (id: string) => void;
+  onToggleRail: () => void;
+  onProject: (id?: string) => void;
+  onConversation: (id: string) => void;
+  onNewChat: () => void;
+  onDeleteProject: (id: string) => void;
+  onRefresh: () => Promise<void>;
+}) {
+  const { connections, addConnection, removeConnection, updateConnection } = useAppStore();
+  const activeCore = connections.find((core) => core.id === props.activeCoreId) ?? connections[0];
+  const [alias, setAlias] = useState(activeCore?.alias ?? '');
+  const [endpoint, setEndpoint] = useState(activeCore?.endpoint ?? 'http://127.0.0.1:10065');
+  const [apiKey, setApiKey] = useState(activeCore?.apiKey ?? '');
+  const [projectPath, setProjectPath] = useState('');
+  const [projectName, setProjectName] = useState('');
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setAlias(activeCore?.alias ?? '');
+    setEndpoint(activeCore?.endpoint ?? 'http://127.0.0.1:10065');
+    setApiKey(activeCore?.apiKey ?? '');
+  }, [activeCore]);
+
+  async function addProjectClick() {
+    if (!props.api) {
+      toast('Connect a core first', 'error', 'Add an endpoint and API key, then Save.');
+      return;
+    }
+    if (!projectPath.trim()) {
+      toast('Pick a folder', 'info', 'Use Browse to choose a folder on the core machine.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const name = projectName.trim() || projectPath.split(/[\\/]/).filter(Boolean).pop() || 'Project';
+      const project = await props.api.addProject(name, projectPath.trim());
+      setProjectName('');
+      setProjectPath('');
+      await props.onRefresh();
+      props.onProject(project.id);
+      toast('Project added', 'success', project.name);
+    } catch (error) {
+      toastError(error, 'Could not add project');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function testConnection() {
+    if (!endpoint.trim() || !apiKey.trim()) {
+      toast('Endpoint and API key required', 'error');
+      return;
+    }
+    setTesting(true);
+    try {
+      const probe = new CoreApi({ id: 'probe', alias, endpoint: endpoint.trim(), apiKey: apiKey.trim() });
+      const info = await probe.system();
+      toast('Core reachable', 'success', `${String(info.name ?? 'core')} · protocol ${String(info.protocolVersion ?? 1)}`);
+    } catch (error) {
+      toastError(error, 'Connection failed');
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  async function deleteProject(project: Project) {
+    const ok = await confirmDialog({
+      title: 'Remove project?',
+      message: `“${project.name}” will be removed from evcod. Files on disk are not touched.`,
+      confirmLabel: 'Remove',
+      danger: true,
+    });
+    if (!ok) return;
+    props.onDeleteProject(project.id);
+  }
+
+  return (
+    <aside className="project-rail" data-expanded={props.railExpanded} aria-label="Project rail">
+      <div className="traffic-space">
+        <span className="traffic-dot close" />
+        <span className="traffic-dot minimize" />
+        <span className="traffic-dot zoom" />
+        <span className="brand-mark">evcod</span>
+      </div>
+      <button
+        className="rail-button toggle"
+        aria-label="Toggle sidebar"
+        aria-expanded={props.railExpanded}
+        onClick={props.onToggleRail}
+      >
+        {props.railExpanded ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
+        <span className="rail-label">Collapse</span>
+      </button>
+
+      <div className="project-stack">
+        {props.projects.map((project) => (
+          <div className={cx('project-token-wrap', project.id === props.activeProjectId && 'active')} key={project.id}>
+            <button
+              className={cx('project-token', project.id === props.activeProjectId && 'active')}
+              title={project.path}
+              onClick={() => props.onProject(project.id)}
+            >
+              <span className="project-token-letter">{project.name.slice(0, 1).toUpperCase()}</span>
+              <span className="rail-label">{project.name}</span>
+            </button>
+            {props.railExpanded ? (
+              <button className="token-trash" aria-label={`Remove ${project.name}`} onClick={() => deleteProject(project)}>
+                <Trash2 size={13} />
+              </button>
+            ) : null}
+          </div>
+        ))}
+        <button className="project-token add" onClick={addProjectClick} title="Add the project from the fields below">
+          <Plus size={15} />
+          <span className="rail-label">Add project</span>
+        </button>
+      </div>
+
+      {props.railExpanded ? (
+        <div className="rail-details">
+          <section className="side-section">
+            <div className="side-heading">
+              <Server size={14} /> Core connection
+            </div>
+            <div className="stack">
+              {connections.map((core) => (
+                <button
+                  className={cx('list-row', core.id === props.activeCoreId && 'active')}
+                  key={core.id}
+                  onClick={() => props.onCore(core.id)}
+                >
+                  <span>{core.alias}</span>
+                  <small>{core.endpoint.replace(/^https?:\/\//, '')}</small>
+                </button>
+              ))}
+            </div>
+            <div className="form-grid">
+              <input value={alias} onChange={(event) => setAlias(event.target.value)} placeholder="Alias" />
+              <input value={endpoint} onChange={(event) => setEndpoint(event.target.value)} placeholder="http://127.0.0.1:10065" />
+              <input value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="API key" type="password" />
+              <div className="button-row four">
+                <button onClick={testConnection} disabled={testing} title="Test connection">
+                  <Plug size={14} /> {testing ? 'Testing' : 'Test'}
+                </button>
+                <button onClick={() => activeCore && updateConnection(activeCore.id, { alias, endpoint, apiKey })} title="Save to active core">
+                  <KeyRound size={14} /> Save
+                </button>
+                <button onClick={() => addConnection({ alias: alias || 'Core', endpoint, apiKey })} title="Add as new core">
+                  <Plus size={14} /> Add
+                </button>
+                {activeCore && connections.length > 1 ? (
+                  <button className="danger" onClick={() => removeConnection(activeCore.id)} title="Remove core">
+                    <Trash2 size={14} />
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </section>
+
+          <section className="side-section">
+            <div className="side-heading">
+              <Folder size={14} /> Add project
+            </div>
+            <div className="form-grid">
+              <input value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="Project name" />
+              <div className="path-picker-row">
+                <input value={projectPath} onChange={(event) => setProjectPath(event.target.value)} placeholder="C:\\path\\to\\workspace" />
+                <button onClick={() => setPickerOpen(true)}>
+                  <Folder size={14} /> Browse
+                </button>
+              </div>
+              <button className="primary-action" onClick={addProjectClick} disabled={busy}>
+                <Plus size={14} /> Add project
+              </button>
+            </div>
+          </section>
+
+          <section className="side-section">
+            <div className="side-heading">
+              <MessageSquare size={14} /> Sessions
+              <button className="heading-action" onClick={props.onNewChat} title="New conversation">
+                <Plus size={13} />
+              </button>
+            </div>
+            <div className="stack">
+              {props.conversations.length === 0 ? <p className="muted tiny">No conversations yet.</p> : null}
+              {[...props.conversations]
+                .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))
+                .slice(0, 10)
+                .map((conversation) => (
+                <button
+                  className={cx('list-row', conversation.id === props.activeConversationId && 'active')}
+                  key={conversation.id}
+                  onClick={() => props.onConversation(conversation.id)}
+                >
+                  <span>{conversation.title}</span>
+                  <small>{formatDateTime(conversation.updatedAt)}</small>
+                </button>
+              ))}
+            </div>
+          </section>
+        </div>
+      ) : null}
+
+      <div className="rail-footer">
+        <button className="rail-button" title="Terminal" onClick={() => useAppStore.getState().setMode('terminal')}>
+          <TerminalSquare size={16} />
+          <span className="rail-label">Terminal</span>
+        </button>
+        <button className="rail-button" title="Chat" onClick={() => useAppStore.getState().setMode('conversation')}>
+          <Bot size={16} />
+          <span className="rail-label">Chat</span>
+        </button>
+        <button className="rail-button" title="Settings" onClick={() => toast('Settings', 'info', 'Connection and layout settings live in the rail above.')}>
+          <Settings size={16} />
+          <span className="rail-label">Settings</span>
+        </button>
+      </div>
+      {pickerOpen ? (
+        <DirectoryPicker
+          api={props.api}
+          initialPath={projectPath}
+          onCancel={() => setPickerOpen(false)}
+          onSelect={(path) => {
+            setProjectPath(path);
+            setProjectName((current) => current || path.split(/[\\/]/).filter(Boolean).pop() || 'Project');
+            setPickerOpen(false);
+          }}
+        />
+      ) : null}
+    </aside>
+  );
+}

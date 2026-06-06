@@ -1,0 +1,390 @@
+import type {
+  AgentSession,
+  ChatMessage,
+  CoreConnection,
+  Conversation,
+  DirectoryListing,
+  FileEntry,
+  FileReadResult,
+  FileSearchHit,
+  GitBranch,
+  GitCommit,
+  GitStashEntry,
+  GitStatus,
+  Project,
+  TerminalPane,
+  TerminalSnapshot,
+  Worktree,
+  WorkspaceTab,
+} from './types';
+
+export class CoreApi {
+  constructor(private readonly core: CoreConnection) {}
+
+  private url(path: string): string {
+    return `${this.core.endpoint.replace(/\/$/, '')}${path}`;
+  }
+
+  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const response = await fetch(this.url(path), {
+      ...init,
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${this.core.apiKey}`,
+        ...(init.headers ?? {}),
+      },
+    });
+
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({ message: response.statusText }));
+      throw new Error(body.message ?? response.statusText);
+    }
+
+    if (response.status === 204) {
+      return undefined as T;
+    }
+    return response.json() as Promise<T>;
+  }
+
+  system() {
+    return this.request<Record<string, unknown>>('/api/system');
+  }
+
+  listProjects() {
+    return this.request<Project[]>('/api/projects');
+  }
+
+  addProject(name: string, path: string) {
+    return this.request<Project>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name, path }),
+    });
+  }
+
+  deleteProject(id: string) {
+    return this.request<void>(`/api/projects/${id}`, { method: 'DELETE' });
+  }
+
+  listWorktrees(projectId: string) {
+    return this.request<Worktree[]>(`/api/worktrees?${new URLSearchParams({ projectId })}`);
+  }
+
+  refreshWorktrees(projectId: string) {
+    return this.request<Worktree[]>('/api/worktrees/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ projectId }),
+    });
+  }
+
+  createWorktree(input: {
+    projectId: string;
+    name: string;
+    path: string;
+    branch: string;
+    createBranch?: boolean;
+    baseBranch?: string;
+  }) {
+    return this.request<Worktree>('/api/worktrees', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  removeWorktree(id: string) {
+    return this.request<void>(`/api/worktrees/${id}`, { method: 'DELETE' });
+  }
+
+  listWorkspaceTabs(projectId: string, worktreeId?: string) {
+    const params = new URLSearchParams({ projectId });
+    if (worktreeId) params.set('worktreeId', worktreeId);
+    return this.request<WorkspaceTab[]>(`/api/workspace/tabs?${params}`);
+  }
+
+  createWorkspaceTab(projectId: string, kind: string, title: string, path?: string, worktreeId?: string) {
+    return this.request<WorkspaceTab>('/api/workspace/tabs', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, kind, title, path }),
+    });
+  }
+
+  updateWorkspaceTab(id: string, patch: Partial<Pick<WorkspaceTab, 'title' | 'active' | 'pinned' | 'color'>>) {
+    return this.request<{ ok: true }>(`/api/workspace/tabs/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+  }
+
+  deleteWorkspaceTab(id: string) {
+    return this.request<void>(`/api/workspace/tabs/${id}`, { method: 'DELETE' });
+  }
+
+  listFiles(projectId: string, path = '', worktreeId?: string) {
+    const params = new URLSearchParams({ projectId, path });
+    if (worktreeId) params.set('worktreeId', worktreeId);
+    return this.request<FileEntry[]>(`/api/files/list?${params}`);
+  }
+
+  browseDirectories(path?: string) {
+    const params = new URLSearchParams();
+    if (path) params.set('path', path);
+    return this.request<DirectoryListing>(`/api/files/browse-directories?${params}`);
+  }
+
+  readFile(projectId: string, path: string, worktreeId?: string) {
+    const params = new URLSearchParams({ projectId, path });
+    if (worktreeId) params.set('worktreeId', worktreeId);
+    return this.request<FileReadResult>(`/api/files/read?${params}`);
+  }
+
+  searchFiles(projectId: string, q: string, worktreeId?: string, path?: string) {
+    const params = new URLSearchParams({ projectId, q });
+    if (worktreeId) params.set('worktreeId', worktreeId);
+    if (path) params.set('path', path);
+    return this.request<{ hits: FileSearchHit[] }>(`/api/files/search?${params}`);
+  }
+
+  writeFile(projectId: string, path: string, content: string, worktreeId?: string) {
+    return this.request<{ ok: true }>('/api/files/write', {
+      method: 'PUT',
+      body: JSON.stringify({ projectId, worktreeId, path, content }),
+    });
+  }
+
+  createFile(projectId: string, path: string, content = '', worktreeId?: string) {
+    return this.request<{ ok: true }>('/api/files/create', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, path, content }),
+    });
+  }
+
+  createDirectory(projectId: string, path: string, worktreeId?: string) {
+    return this.request<{ ok: true }>('/api/files/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, path }),
+    });
+  }
+
+  renameFile(projectId: string, from: string, to: string, worktreeId?: string) {
+    return this.request<{ ok: true }>('/api/files/rename', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, from, to }),
+    });
+  }
+
+  deleteFile(projectId: string, path: string, worktreeId?: string) {
+    const params = new URLSearchParams({ projectId, path });
+    if (worktreeId) params.set('worktreeId', worktreeId);
+    return this.request<{ ok: true }>(`/api/files/delete?${params}`, { method: 'DELETE' });
+  }
+
+  gitStatus(projectId: string, worktreeId?: string) {
+    const params = new URLSearchParams({ projectId });
+    if (worktreeId) params.set('worktreeId', worktreeId);
+    return this.request<GitStatus>(`/api/git/status?${params}`);
+  }
+
+  gitDiff(projectId: string, path?: string, staged = false, worktreeId?: string) {
+    const params = new URLSearchParams({ projectId, staged: String(staged) });
+    if (path) params.set('path', path);
+    if (worktreeId) params.set('worktreeId', worktreeId);
+    return this.request<{ path?: string; staged: boolean; diff: string }>(`/api/git/diff?${params}`);
+  }
+
+  gitBranches(projectId: string, worktreeId?: string) {
+    const params = new URLSearchParams({ projectId });
+    if (worktreeId) params.set('worktreeId', worktreeId);
+    return this.request<GitBranch[]>(`/api/git/branches?${params}`);
+  }
+
+  gitLog(projectId: string, worktreeId?: string, limit = 60) {
+    const params = new URLSearchParams({ projectId, limit: String(limit) });
+    if (worktreeId) params.set('worktreeId', worktreeId);
+    return this.request<GitCommit[]>(`/api/git/log?${params}`);
+  }
+
+  gitCheckout(projectId: string, branch: string, create = false, worktreeId?: string) {
+    return this.request<{ ok: true; output: string }>('/api/git/checkout', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, branch, create }),
+    });
+  }
+
+  gitCreateBranch(projectId: string, name: string, baseBranch?: string, worktreeId?: string) {
+    return this.request<{ ok: true }>('/api/git/branch', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, name, baseBranch, checkout: true }),
+    });
+  }
+
+  gitStage(projectId: string, paths: string[], worktreeId?: string) {
+    return this.request<{ ok: true }>('/api/git/stage', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, paths }),
+    });
+  }
+
+  gitUnstage(projectId: string, paths: string[], worktreeId?: string) {
+    return this.request<{ ok: true }>('/api/git/unstage', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, paths }),
+    });
+  }
+
+  gitDiscard(projectId: string, paths: string[], worktreeId?: string) {
+    return this.request<{ ok: true }>('/api/git/discard', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, paths }),
+    });
+  }
+
+  gitCommit(projectId: string, message: string, stageAll = false, worktreeId?: string) {
+    return this.request<{ ok: true; output: string }>('/api/git/commit', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, message, stageAll }),
+    });
+  }
+
+  gitPull(projectId: string, worktreeId?: string) {
+    return this.request<{ ok: true; output: string }>('/api/git/pull', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId }),
+    });
+  }
+
+  gitPush(projectId: string, worktreeId?: string) {
+    return this.request<{ ok: true; output: string }>('/api/git/push', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId }),
+    });
+  }
+
+  gitStashList(projectId: string, worktreeId?: string) {
+    const params = new URLSearchParams({ projectId });
+    if (worktreeId) params.set('worktreeId', worktreeId);
+    return this.request<GitStashEntry[]>(`/api/git/stash?${params}`);
+  }
+
+  gitStashPush(projectId: string, message?: string, worktreeId?: string) {
+    return this.request<{ ok: true; output: string }>('/api/git/stash', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, message, includeUntracked: true }),
+    });
+  }
+
+  gitStashApply(projectId: string, reference?: string, drop = true, worktreeId?: string) {
+    return this.request<{ ok: true; output: string }>('/api/git/stash/apply', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, worktreeId, reference, drop }),
+    });
+  }
+
+  listPanes() {
+    return this.request<TerminalPane[]>('/api/terminal/panes');
+  }
+
+  createPane(projectId?: string, rows = 30, cols = 100) {
+    return this.request<TerminalPane>('/api/terminal/panes', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, rows, cols }),
+    });
+  }
+
+  snapshotPane(paneId: string) {
+    return this.request<TerminalSnapshot>(`/api/terminal/panes/${paneId}/snapshot`);
+  }
+
+  inputPane(paneId: string, data: string) {
+    return this.request<{ ok: true }>(`/api/terminal/panes/${paneId}/input`, {
+      method: 'POST',
+      body: JSON.stringify({ data, encoding: 'utf8' }),
+    });
+  }
+
+  resizePane(paneId: string, rows: number, cols: number) {
+    return this.request<{ ok: true }>(`/api/terminal/panes/${paneId}/resize`, {
+      method: 'POST',
+      body: JSON.stringify({ rows, cols }),
+    });
+  }
+
+  closePane(paneId: string) {
+    return this.request<void>(`/api/terminal/panes/${paneId}`, { method: 'DELETE' });
+  }
+
+  listConversations() {
+    return this.request<Conversation[]>('/api/conversations');
+  }
+
+  createConversation(projectId?: string, title = 'New conversation') {
+    return this.request<Conversation>('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, title }),
+    });
+  }
+
+  listMessages(conversationId: string) {
+    return this.request<ChatMessage[]>(`/api/conversations/${conversationId}/messages`);
+  }
+
+  sendMessage(conversationId: string, content: string) {
+    return this.request<{ messages: ChatMessage[] }>(`/api/conversations/${conversationId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    });
+  }
+
+  listAgentSessions(conversationId?: string) {
+    const params = new URLSearchParams();
+    if (conversationId) params.set('conversationId', conversationId);
+    const query = params.toString();
+    return this.request<AgentSession[]>(`/api/agent/sessions${query ? `?${query}` : ''}`);
+  }
+
+  bindAgentSession(input: { conversationId: string; paneId?: string; agentType: string }) {
+    return this.request<AgentSession>('/api/agent/sessions', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  updateAgentSession(id: string, patch: Partial<Pick<AgentSession, 'paneId' | 'agentType' | 'status'>>) {
+    return this.request<AgentSession>(`/api/agent/sessions/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+  }
+
+  cancelAgentSession(id: string, owner = 'web') {
+    return this.request<AgentSession>(`/api/agent/sessions/${id}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({ owner }),
+    });
+  }
+
+  agentCommand(agentType: string, conversationId: string, paneId?: string, model?: string) {
+    const args = [
+      'evcod-warp',
+      agentType,
+      '--core',
+      this.core.endpoint,
+      '--api-key',
+      this.core.apiKey,
+      '--conversation',
+      conversationId,
+      '--terminal',
+    ];
+    if (paneId) args.push('--pane', paneId);
+    if (model) args.push('--model', model);
+    return args.map(shellQuote).join(' ');
+  }
+
+  wsUrl() {
+    const endpoint = this.core.endpoint.replace(/^http/, 'ws').replace(/\/$/, '');
+    return `${endpoint}/ws/rpc?token=${encodeURIComponent(this.core.apiKey)}`;
+  }
+}
+
+function shellQuote(value: string) {
+  if (/^[A-Za-z0-9_./:=@-]+$/.test(value)) return value;
+  return `"${value.replace(/(["`$\\])/g, '\\$1')}"`;
+}
