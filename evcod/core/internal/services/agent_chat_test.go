@@ -67,6 +67,18 @@ func TestChatSendPersistsUserOnlyAndRequestsTurn(t *testing.T) {
 	}
 }
 
+func TestNormalizeTerminalInputForWindowsHost(t *testing.T) {
+	input := "echo one\nsecond\r\nthird\n"
+	got := normalizeTerminalInputForOS(input, "windows")
+	want := "echo one\rsecond\r\nthird\r"
+	if got != want {
+		t.Fatalf("unexpected normalized input: got %q want %q", got, want)
+	}
+	if linux := normalizeTerminalInputForOS(input, "linux"); linux != input {
+		t.Fatalf("non-Windows input should be unchanged: got %q", linux)
+	}
+}
+
 func TestAgentMessageDeltaAndStatus(t *testing.T) {
 	svc, _ := newTestServices(t)
 	conversation, err := svc.Chat.CreateConversation("", "test")

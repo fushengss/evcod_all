@@ -810,10 +810,30 @@ func (s *TerminalService) Input(id, data string) error {
 	if pane.pty == nil {
 		return errors.New("terminal input is not available")
 	}
-	if _, err := pane.pty.Write([]byte(data)); err != nil {
+	if _, err := pane.pty.Write([]byte(normalizeTerminalInputForHost(data))); err != nil {
 		return err
 	}
 	return nil
+}
+
+func normalizeTerminalInputForHost(data string) string {
+	return normalizeTerminalInputForOS(data, runtime.GOOS)
+}
+
+func normalizeTerminalInputForOS(data, goos string) string {
+	if goos != "windows" {
+		return data
+	}
+	var builder strings.Builder
+	builder.Grow(len(data))
+	for index, char := range data {
+		if char == '\n' && (index == 0 || data[index-1] != '\r') {
+			builder.WriteByte('\r')
+			continue
+		}
+		builder.WriteRune(char)
+	}
+	return builder.String()
 }
 
 func (s *TerminalService) emitTerminalOutput(id string, frame []byte) error {

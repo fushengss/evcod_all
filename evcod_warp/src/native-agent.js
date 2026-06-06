@@ -11,6 +11,7 @@ import {
 
 const DISCOVERY_POLL_MS = 800;
 const MIRROR_POLL_MS = 1200;
+const DEFAULT_INPUT_READY_DELAY_MS = 800;
 
 // Generic wrapper for agents that run native interactive CLIs (claude, codex,
 // gemini, qwen). The agent's own TUI owns the pane terminal; this controller
@@ -30,6 +31,10 @@ export class NativeAgentController {
     this.scheduledTurns = new Set();
     this.pendingWebEchoes = new Map();
     this.pendingWebEchoTurns = new Map();
+    this.turnQueue = Promise.resolve();
+    this.turnInjected = new Map();
+    this.turnCompleted = new Set();
+    this.turnCompletionWaiters = new Map();
     this.emitted = new Map();
     this.lastKnownSize = 0;
     this.lastMessageCount = 0;
@@ -87,6 +92,7 @@ export class NativeAgentController {
     this.transcriptPath = transcript.path;
     this.lastKnownSize = transcript.offsetBytes ?? 0;
     this.lastMessageCount = transcript.offsetMessages ?? 0;
+    this.inputReadyAt = Date.now() + agentConfig.inputReadyDelayMs;
     return { agentType: this.agentType, transcriptPath: this.transcriptPath };
   }
 
@@ -119,14 +125,20 @@ export class NativeAgentController {
 
   async catchUpPending() {
     const messages = await this.core.listMessages(this.conversationId).catch(() => []);
-    let pending;
+    let pending = [];
     for (const message of messages) {
-      if (message.role === 'user') pending = message;
-      else if (message.role === 'assistant') pending = undefined;
+      if (message.role === 'user') pending.push(message);
+      else if (message.role === 'assistant') pending = [];
     }
-    if (!pending || pending.source === 'agent' || pending.source === 'terminal') return;
-    const turnId = String(pending.turnId ?? pending.id ?? '');
-    if (turnId) await this.enqueuePrompt(String(pending.content ?? ''), turnId, pending.source ?? 'web');
+    let firstInjected;
+    for (const message of pending) {
+      if (message.source === 'agent' || message.source === 'terminal') continue;
+      const turnId = String(message.turnId ?? message.id ?? '');
+      if (!turnId) continue;
+      const injected = this.enqueuePrompt(String(message.content ?? ''), turnId, message.source ?? 'web');
+      firstInjected ??= injected;
+    }
+    await (firstInjected ?? Promise.resolve());
   }
 
   async #handleEvent(event) {
@@ -144,7 +156,7 @@ export class NativeAgentController {
   }
 
   async enqueuePrompt(prompt, turnId, source) {
-    if (!turnId || this.scheduledTurns.has(turnId)) return;
+    if (!turnId || this.scheduledTurns.has(turnId)) return this.#waitForTurnInjected(turnId);
     this.scheduledTurns.add(turnId);
     if (source !== 'terminal') {
       const normalized = normalizePrompt(prompt);
@@ -153,17 +165,28 @@ export class NativeAgentController {
         incrementCount(this.pendingWebEchoes, normalized);
       }
     }
-    await this.promptFromChat(prompt, turnId, source);
+    const injected = this.#createTurnInjected(turnId);
+    this.turnQueue = this.turnQueue.catch(() => undefined).then(() => this.#runQueuedPrompt(prompt, turnId, source));
+    return injected;
+  }
+
+  async #runQueuedPrompt(prompt, turnId, source) {
+    const completed = this.#waitForTurnCompletion(turnId);
+    const sent = await this.promptFromChat(prompt, turnId, source);
+    this.#resolveTurnInjected(turnId);
+    if (sent) await completed;
   }
 
   async promptFromChat(prompt, turnId, source) {
-    if (!prompt.trim() || !this.paneId) return;
+    if (!prompt.trim() || !this.paneId) return false;
     const owner = source === 'terminal' ? 'terminal' : 'web';
     try {
+      await this.#waitUntilInputReady();
       this.activeTurnId = turnId || undefined;
       this.activeOwner = owner;
       if (this.session) this.session = await this.core.acquireLock(this.session.id, owner, turnId);
-      await this.core.inputPane(this.paneId, `${prompt}\n`);
+      await this.core.inputPane(this.paneId, terminalSubmit(prompt));
+      return true;
     } catch (error) {
       await this.#emitMessage({
         kind: 'error',
@@ -171,6 +194,7 @@ export class NativeAgentController {
         status: 'failed',
       });
       await this.#completeActiveTurn('failed');
+      return false;
     }
   }
 
@@ -314,10 +338,54 @@ export class NativeAgentController {
     this.activeTurnId = undefined;
     this.activeOwner = undefined;
     this.#forgetPendingWebEcho(turnId);
+    this.#resolveTurnCompletion(turnId);
     await this.core.completeTurn(this.conversationId, turnId, status).catch(() => undefined);
     if (this.session) {
       this.session = await this.core.releaseLock(this.session.id, owner, status === 'completed' ? 'idle' : 'error').catch(() => this.session);
     }
+  }
+
+  async #waitUntilInputReady() {
+    const delayMs = (this.inputReadyAt ?? 0) - Date.now();
+    if (delayMs > 0) await delay(delayMs);
+  }
+
+  #createTurnInjected(turnId) {
+    if (!turnId || this.turnInjected.has(turnId)) return this.#waitForTurnInjected(turnId);
+    let resolveInjected;
+    const promise = new Promise((resolveWait) => {
+      resolveInjected = resolveWait;
+    });
+    this.turnInjected.set(turnId, { promise, resolve: resolveInjected });
+    return promise;
+  }
+
+  #waitForTurnInjected(turnId) {
+    return this.turnInjected.get(turnId)?.promise ?? Promise.resolve();
+  }
+
+  #resolveTurnInjected(turnId) {
+    const waiter = this.turnInjected.get(turnId);
+    if (!waiter) return;
+    this.turnInjected.delete(turnId);
+    waiter.resolve();
+  }
+
+  #waitForTurnCompletion(turnId) {
+    if (!turnId || this.turnCompleted.has(turnId)) return Promise.resolve();
+    return new Promise((resolveWait) => {
+      const waiters = this.turnCompletionWaiters.get(turnId) ?? [];
+      waiters.push(resolveWait);
+      this.turnCompletionWaiters.set(turnId, waiters);
+    });
+  }
+
+  #resolveTurnCompletion(turnId) {
+    if (!turnId) return;
+    this.turnCompleted.add(turnId);
+    const waiters = this.turnCompletionWaiters.get(turnId) ?? [];
+    this.turnCompletionWaiters.delete(turnId);
+    for (const resolveWait of waiters) resolveWait();
   }
 
   async stop() {
@@ -342,6 +410,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
         extensions: ['.jsonl'],
         transcriptFormat: 'jsonl',
         parseTranscriptLine: normalizeClaudeTranscriptLine,
+        inputReadyDelayMs: nativeInputReadyDelayMs(env),
         env: {},
       };
     }
@@ -356,6 +425,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
         extensions: ['.jsonl'],
         transcriptFormat: 'jsonl',
         parseTranscriptLine: normalizeCodexTranscriptLine,
+        inputReadyDelayMs: nativeInputReadyDelayMs(env),
         env: {},
       };
     }
@@ -375,6 +445,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
         extensions: ['.json'],
         transcriptFormat: 'json',
         parseTranscriptMessage: normalizeGeminiTranscriptMessage,
+        inputReadyDelayMs: nativeInputReadyDelayMs(env),
         env: {},
       };
     }
@@ -389,6 +460,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
         extensions: ['.jsonl'],
         transcriptFormat: 'jsonl',
         parseTranscriptLine: normalizeQwenTranscriptLine,
+        inputReadyDelayMs: nativeInputReadyDelayMs(env),
         env: {},
       };
     }
@@ -480,6 +552,15 @@ function messageKey(message) {
 
 function normalizePrompt(value) {
   return String(value ?? '').replace(/\r\n/g, '\n').trim();
+}
+
+function terminalSubmit(value) {
+  return `${String(value ?? '').replace(/\r?\n/g, '\r')}\r`;
+}
+
+function nativeInputReadyDelayMs(env) {
+  const parsed = Number.parseInt(env.EVCOD_NATIVE_INPUT_READY_DELAY_MS ?? '', 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_INPUT_READY_DELAY_MS;
 }
 
 function incrementCount(map, key) {

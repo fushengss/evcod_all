@@ -102,7 +102,7 @@ test('discovers a new transcript, mirrors messages, and completes pending turn',
   assert(existsSync(transcriptPath));
 
   await controller.catchUpPending();
-  assert.deepEqual(calls.find((call) => call[0] === 'inputPane'), ['inputPane', 'pane-1', 'create hello.txt\n']);
+  assert.deepEqual(calls.find((call) => call[0] === 'inputPane'), ['inputPane', 'pane-1', 'create hello.txt\r']);
 
   await writeFile(
     transcriptPath,
@@ -130,7 +130,7 @@ test('discovers a new transcript, mirrors messages, and completes pending turn',
     payload: { conversationId: 'conversation-1', turnId: 'turn-2', source: 'web', message: { content: 'second', source: 'web' } },
   });
   await new Promise((resolveWait) => setTimeout(resolveWait, 0));
-  assert(calls.some((call) => call[0] === 'inputPane' && call[1] === 'pane-1' && call[2] === 'second\n'));
+  assert(calls.some((call) => call[0] === 'inputPane' && call[1] === 'pane-1' && call[2] === 'second\r'));
 
   await controller.stop();
 });
@@ -194,7 +194,7 @@ for (const agentType of ['claude', 'codex']) {
     await writeFile(transcriptPath, '', 'utf8');
 
     await controller.catchUpPending();
-    assert(calls.some((call) => call[0] === 'inputPane' && call[2] === 'from web\n'));
+    assert(calls.some((call) => call[0] === 'inputPane' && call[2] === 'from web\r'));
 
     let transcript = [...transcriptRecords(agentType, 'from web', 'web answer', 'web')].join('\n') + '\n';
     await writeFile(transcriptPath, transcript, 'utf8');
@@ -226,6 +226,100 @@ for (const agentType of ['claude', 'codex']) {
     await controller.stop();
   });
 }
+
+test('queues all pending web prompts that arrive before native agent is ready', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
+  const transcriptPath = join(projectPath, 'claude.jsonl');
+  const calls = [];
+
+  const core = {
+    async listMessages() {
+      return [
+        { id: 'user-1', role: 'user', turnId: 'turn-1', content: 'first pending', source: 'web' },
+        { id: 'user-2', role: 'user', turnId: 'turn-2', content: 'second pending', source: 'web' },
+      ];
+    },
+    async acquireLock(sessionId, owner, turnId) {
+      calls.push(['acquireLock', sessionId, owner, turnId]);
+      return { id: sessionId, lockOwner: owner, lockTurnId: turnId };
+    },
+    async releaseLock(sessionId, owner, status) {
+      calls.push(['releaseLock', sessionId, owner, status]);
+      return { id: sessionId, status };
+    },
+    async completeTurn(conversationId, turnId, status) {
+      calls.push(['completeTurn', conversationId, turnId, status]);
+    },
+    async inputPane(paneId, data) {
+      calls.push(['inputPane', paneId, data]);
+    },
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `message-${calls.length}`, ...message };
+    },
+    close() {},
+  };
+
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'claude',
+    projectPath,
+    homeDir,
+    env: { EVCOD_NATIVE_INPUT_READY_DELAY_MS: '0' },
+    spawnImpl() {
+      throw new Error('spawn should not run in this test');
+    },
+  });
+  controller.agentConfig = getAgentConfig('claude', projectPath, { homeDir, env: { EVCOD_NATIVE_INPUT_READY_DELAY_MS: '0' } });
+  controller.parseTranscriptLine = controller.agentConfig.parseTranscriptLine;
+  controller.transcriptPath = transcriptPath;
+  controller.session = { id: 'session-1' };
+  controller.inputReadyAt = 0;
+  await writeFile(transcriptPath, '', 'utf8');
+
+  await controller.catchUpPending();
+  assert.deepEqual(calls.filter((call) => call[0] === 'inputPane').map((call) => call[2]), ['first pending\r']);
+
+  await writeFile(
+    transcriptPath,
+    [
+      JSON.stringify({ type: 'user', uuid: 'user-1', message: { role: 'user', content: 'first pending' } }),
+      JSON.stringify({ type: 'assistant', uuid: 'assistant-1', message: { content: [{ type: 'text', text: 'first done' }] } }),
+      JSON.stringify({ type: 'result', uuid: 'result-1', usage: { input_tokens: 1, output_tokens: 2 } }),
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  await controller.syncOnce();
+  await new Promise((resolveWait) => setTimeout(resolveWait, 0));
+
+  assert.deepEqual(calls.filter((call) => call[0] === 'inputPane').map((call) => call[2]), ['first pending\r', 'second pending\r']);
+  assert(calls.some((call) => call[0] === 'createAgentMessage' && call[2].content === 'first done' && call[2].turnId === 'turn-1'));
+
+  await writeFile(
+    transcriptPath,
+    [
+      JSON.stringify({ type: 'user', uuid: 'user-1', message: { role: 'user', content: 'first pending' } }),
+      JSON.stringify({ type: 'assistant', uuid: 'assistant-1', message: { content: [{ type: 'text', text: 'first done' }] } }),
+      JSON.stringify({ type: 'result', uuid: 'result-1', usage: { input_tokens: 1, output_tokens: 2 } }),
+      JSON.stringify({ type: 'user', uuid: 'user-2', message: { role: 'user', content: 'second pending' } }),
+      JSON.stringify({ type: 'assistant', uuid: 'assistant-2', message: { content: [{ type: 'text', text: 'second done' }] } }),
+      JSON.stringify({ type: 'result', uuid: 'result-2', usage: { input_tokens: 1, output_tokens: 2 } }),
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  await controller.syncOnce();
+
+  assert(calls.some((call) => call[0] === 'createAgentMessage' && call[2].content === 'second done' && call[2].turnId === 'turn-2'));
+  assert(calls.some((call) => call[0] === 'completeTurn' && call[2] === 'turn-1' && call[3] === 'completed'));
+  assert(calls.some((call) => call[0] === 'completeTurn' && call[2] === 'turn-2' && call[3] === 'completed'));
+
+  await controller.stop();
+});
 
 function transcriptRecords(agentType, userContent, assistantContent, suffix) {
   if (agentType === 'claude') {
