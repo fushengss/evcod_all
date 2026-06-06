@@ -1,0 +1,12 @@
+.tmp/
+参考项目/
+node_modules/
+dist/
+target/
+*.tsbuildinfo
+webui/vite.config.js
+webui/vite.config.d.ts
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env

@@ -1,0 +1,798 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/gorilla/websocket"
+
+	"evcod/core/internal/domain"
+	"evcod/core/internal/events"
+	"evcod/core/internal/services"
+)
+
+type Router struct {
+	services *services.Services
+	mux      *http.ServeMux
+	upgrader websocket.Upgrader
+}
+
+func NewRouter(services *services.Services) http.Handler {
+	r := &Router{
+		services: services,
+		mux:      http.NewServeMux(),
+		upgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
+	}
+	r.routes()
+	return r
+}
+
+func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	enableCORS(w)
+	if req.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !r.authorized(req) {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid API key")
+		return
+	}
+	r.mux.ServeHTTP(w, req)
+}
+
+func (r *Router) routes() {
+	r.mux.HandleFunc("/api/system", r.system)
+	r.mux.HandleFunc("/api/projects", r.projects)
+	r.mux.HandleFunc("/api/projects/", r.projectByID)
+	r.mux.HandleFunc("/api/worktrees", r.worktrees)
+	r.mux.HandleFunc("/api/worktrees/refresh", r.refreshWorktrees)
+	r.mux.HandleFunc("/api/worktrees/", r.worktreeByID)
+	r.mux.HandleFunc("/api/workspace/tabs", r.workspaceTabs)
+	r.mux.HandleFunc("/api/workspace/tabs/", r.workspaceTabByID)
+	r.mux.HandleFunc("/api/files/list", r.filesList)
+	r.mux.HandleFunc("/api/files/read", r.fileRead)
+	r.mux.HandleFunc("/api/files/write", r.fileWrite)
+	r.mux.HandleFunc("/api/files/search", r.fileSearch)
+	r.mux.HandleFunc("/api/files/browse-directories", r.browseDirectories)
+	r.mux.HandleFunc("/api/files/create", r.fileCreate)
+	r.mux.HandleFunc("/api/files/mkdir", r.fileMkdir)
+	r.mux.HandleFunc("/api/files/rename", r.fileRename)
+	r.mux.HandleFunc("/api/files/delete", r.fileDelete)
+	r.mux.HandleFunc("/api/git/status", r.gitStatus)
+	r.mux.HandleFunc("/api/git/diff", r.gitDiff)
+	r.mux.HandleFunc("/api/git/log", r.gitLog)
+	r.mux.HandleFunc("/api/git/branches", r.gitBranches)
+	r.mux.HandleFunc("/api/git/checkout", r.gitCheckout)
+	r.mux.HandleFunc("/api/git/branch", r.gitBranch)
+	r.mux.HandleFunc("/api/git/stage", r.gitStage)
+	r.mux.HandleFunc("/api/git/unstage", r.gitUnstage)
+	r.mux.HandleFunc("/api/git/discard", r.gitDiscard)
+	r.mux.HandleFunc("/api/git/commit", r.gitCommit)
+	r.mux.HandleFunc("/api/git/pull", r.gitPull)
+	r.mux.HandleFunc("/api/git/push", r.gitPush)
+	r.mux.HandleFunc("/api/git/stash", r.gitStash)
+	r.mux.HandleFunc("/api/git/stash/apply", r.gitStashApply)
+	r.mux.HandleFunc("/api/terminal/panes", r.terminalPanes)
+	r.mux.HandleFunc("/api/terminal/panes/", r.terminalPaneByID)
+	r.mux.HandleFunc("/api/agent/sessions", r.agentSessions)
+	r.mux.HandleFunc("/api/agent/sessions/", r.agentSessionByID)
+	r.mux.HandleFunc("/api/conversations", r.conversations)
+	r.mux.HandleFunc("/api/conversations/", r.conversationByID)
+	r.mux.HandleFunc("/ws/rpc", r.websocket)
+	r.mux.HandleFunc("/ws/relay", r.relayWebsocket)
+}
+
+func (r *Router) authorized(req *http.Request) bool {
+	token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+	if token == "" {
+		token = req.URL.Query().Get("token")
+	}
+	return r.services.Keys.CheckAPIKey(token)
+}
+
+func (r *Router) system(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"name":            "evcod-core-go",
+		"version":         "0.1.0",
+		"protocolVersion": 1,
+		"platform":        r.services.Runtime.Name(),
+		"defaultBind":     "127.0.0.1:4865",
+		"capabilities": map[string]bool{
+			"terminal": true, "files": true, "fileManagement": true, "filePreview": true,
+			"projects": true, "worktrees": true, "workspaceTabs": true, "git": true,
+			"gitHistory": true, "gitBranching": true, "gitStash": true, "conversations": true,
+			"websocketRpc": true, "websocketRelay": true,
+		},
+	})
+}
+
+func (r *Router) projects(w http.ResponseWriter, req *http.Request) {
+	switch req.Method {
+	case http.MethodGet:
+		writeJSON(w, r.services.Projects.List())
+	case http.MethodPost:
+		var body struct{ Name, Path string }
+		if !decode(w, req, &body) {
+			return
+		}
+		project, err := r.services.Projects.Add(body.Name, body.Path)
+		writeResult(w, project, err)
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (r *Router) projectByID(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodDelete {
+		methodNotAllowed(w)
+		return
+	}
+	id := strings.TrimPrefix(req.URL.Path, "/api/projects/")
+	if err := r.services.Projects.Delete(id); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (r *Router) worktrees(w http.ResponseWriter, req *http.Request) {
+	switch req.Method {
+	case http.MethodGet:
+		writeJSON(w, r.services.Workspace.Worktrees(req.URL.Query().Get("projectId")))
+	case http.MethodPost:
+		var body struct {
+			ProjectID, Name, Path, Branch, BaseBranch string
+			CreateBranch                              bool
+		}
+		if !decode(w, req, &body) {
+			return
+		}
+		tree, err := r.services.Workspace.CreateWorktree(body.ProjectID, body.Name, body.Path, body.Branch, body.BaseBranch, body.CreateBranch)
+		writeResult(w, tree, err)
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (r *Router) refreshWorktrees(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	var body struct{ ProjectID string }
+	if !decode(w, req, &body) {
+		return
+	}
+	writeJSON(w, r.services.Workspace.Refresh(body.ProjectID))
+}
+
+func (r *Router) worktreeByID(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodDelete {
+		methodNotAllowed(w)
+		return
+	}
+	err := r.services.Workspace.DeleteWorktree(strings.TrimPrefix(req.URL.Path, "/api/worktrees/"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (r *Router) workspaceTabs(w http.ResponseWriter, req *http.Request) {
+	switch req.Method {
+	case http.MethodGet:
+		q := req.URL.Query()
+		writeJSON(w, r.services.Workspace.ListTabs(q.Get("projectId"), q.Get("worktreeId")))
+	case http.MethodPost:
+		var body struct{ ProjectID, WorktreeID, Kind, Title, Path string }
+		if !decode(w, req, &body) {
+			return
+		}
+		tab, err := r.services.Workspace.CreateTab(body.ProjectID, body.WorktreeID, body.Kind, body.Title, body.Path)
+		writeResult(w, tab, err)
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (r *Router) workspaceTabByID(w http.ResponseWriter, req *http.Request) {
+	id := strings.TrimPrefix(req.URL.Path, "/api/workspace/tabs/")
+	switch req.Method {
+	case http.MethodPut:
+		var body map[string]any
+		if !decode(w, req, &body) {
+			return
+		}
+		writeResult(w, map[string]bool{"ok": true}, r.services.Workspace.UpdateTab(id, body))
+	case http.MethodDelete:
+		if err := r.services.Workspace.DeleteTab(id); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (r *Router) filesList(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	result, err := r.services.Files.List(q.Get("projectId"), q.Get("worktreeId"), q.Get("path"))
+	writeResult(w, result, err)
+}
+
+func (r *Router) browseDirectories(w http.ResponseWriter, req *http.Request) {
+	result, err := r.services.Files.Browse(req.URL.Query().Get("path"))
+	writeResult(w, result, err)
+}
+
+func (r *Router) fileRead(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	result, err := r.services.Files.Read(q.Get("projectId"), q.Get("worktreeId"), q.Get("path"))
+	writeResult(w, result, err)
+}
+
+func (r *Router) fileWrite(w http.ResponseWriter, req *http.Request) {
+	var body struct{ ProjectID, WorktreeID, Path, Content string }
+	if !decode(w, req, &body) {
+		return
+	}
+	writeResult(w, map[string]bool{"ok": true}, r.services.Files.Write(body.ProjectID, body.WorktreeID, body.Path, body.Content))
+}
+
+func (r *Router) fileCreate(w http.ResponseWriter, req *http.Request) {
+	var body struct{ ProjectID, WorktreeID, Path, Content string }
+	if !decode(w, req, &body) {
+		return
+	}
+	writeResult(w, map[string]bool{"ok": true}, r.services.Files.Create(body.ProjectID, body.WorktreeID, body.Path, body.Content))
+}
+
+func (r *Router) fileMkdir(w http.ResponseWriter, req *http.Request) {
+	var body struct{ ProjectID, WorktreeID, Path string }
+	if !decode(w, req, &body) {
+		return
+	}
+	writeResult(w, map[string]bool{"ok": true}, r.services.Files.Mkdir(body.ProjectID, body.WorktreeID, body.Path))
+}
+
+func (r *Router) fileRename(w http.ResponseWriter, req *http.Request) {
+	var body struct{ ProjectID, WorktreeID, From, To string }
+	if !decode(w, req, &body) {
+		return
+	}
+	writeResult(w, map[string]bool{"ok": true}, r.services.Files.Rename(body.ProjectID, body.WorktreeID, body.From, body.To))
+}
+
+func (r *Router) fileDelete(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	writeResult(w, map[string]bool{"ok": true}, r.services.Files.Delete(q.Get("projectId"), q.Get("worktreeId"), q.Get("path")))
+}
+
+func (r *Router) fileSearch(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	hits, err := r.services.Files.Search(q.Get("projectId"), q.Get("worktreeId"), q.Get("path"), q.Get("q"))
+	writeResult(w, map[string]any{"hits": hits}, err)
+}
+
+func (r *Router) gitStatus(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	result, err := r.services.Git.Status(q.Get("projectId"), q.Get("worktreeId"))
+	writeResult(w, result, err)
+}
+
+func (r *Router) gitDiff(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	staged := q.Get("staged") == "true"
+	diff, err := r.services.Git.Diff(q.Get("projectId"), q.Get("worktreeId"), q.Get("path"), staged)
+	writeResult(w, map[string]any{"path": q.Get("path"), "staged": staged, "diff": diff}, err)
+}
+
+func (r *Router) gitBranches(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	result, err := r.services.Git.Branches(q.Get("projectId"), q.Get("worktreeId"))
+	writeResult(w, result, err)
+}
+
+func (r *Router) gitLog(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	result, err := r.services.Git.Log(q.Get("projectId"), q.Get("worktreeId"), limit)
+	writeResult(w, result, err)
+}
+
+func (r *Router) gitCheckout(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		ProjectID, WorktreeID, Branch string
+		Create                        bool
+	}
+	if !decode(w, req, &body) {
+		return
+	}
+	args := []string{"checkout"}
+	if body.Create {
+		args = append(args, "-b")
+	}
+	args = append(args, body.Branch)
+	out, err := r.services.Git.Run(body.ProjectID, body.WorktreeID, args...)
+	writeResult(w, map[string]any{"ok": true, "output": out}, err)
+}
+
+func (r *Router) gitBranch(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		ProjectID, WorktreeID, Name, BaseBranch string
+		Checkout                                bool
+	}
+	if !decode(w, req, &body) {
+		return
+	}
+	args := []string{"checkout", "-b", body.Name}
+	if body.BaseBranch != "" {
+		args = append(args, body.BaseBranch)
+	}
+	if !body.Checkout {
+		args = []string{"branch", body.Name}
+	}
+	out, err := r.services.Git.Run(body.ProjectID, body.WorktreeID, args...)
+	writeResult(w, map[string]any{"ok": true, "output": out}, err)
+}
+
+func (r *Router) gitStage(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		ProjectID, WorktreeID string
+		Paths                 []string
+	}
+	if !decode(w, req, &body) {
+		return
+	}
+	args := append([]string{"add", "--"}, body.Paths...)
+	out, err := r.services.Git.Run(body.ProjectID, body.WorktreeID, args...)
+	writeResult(w, map[string]any{"ok": true, "output": out}, err)
+}
+
+func (r *Router) gitUnstage(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		ProjectID, WorktreeID string
+		Paths                 []string
+	}
+	if !decode(w, req, &body) {
+		return
+	}
+	args := append([]string{"restore", "--staged", "--"}, body.Paths...)
+	out, err := r.services.Git.Run(body.ProjectID, body.WorktreeID, args...)
+	writeResult(w, map[string]any{"ok": true, "output": out}, err)
+}
+
+func (r *Router) gitDiscard(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		ProjectID, WorktreeID string
+		Paths                 []string
+	}
+	if !decode(w, req, &body) {
+		return
+	}
+	args := append([]string{"checkout", "--"}, body.Paths...)
+	out, err := r.services.Git.Run(body.ProjectID, body.WorktreeID, args...)
+	writeResult(w, map[string]any{"ok": true, "output": out}, err)
+}
+
+func (r *Router) gitCommit(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		ProjectID, WorktreeID, Message string
+		StageAll                       bool
+	}
+	if !decode(w, req, &body) {
+		return
+	}
+	if body.StageAll {
+		_, _ = r.services.Git.Run(body.ProjectID, body.WorktreeID, "add", "-A")
+	}
+	out, err := r.services.Git.Run(body.ProjectID, body.WorktreeID, "commit", "-m", body.Message)
+	writeResult(w, map[string]any{"ok": true, "output": out}, err)
+}
+
+func (r *Router) gitPull(w http.ResponseWriter, req *http.Request) {
+	r.gitSimpleBody(w, req, "pull")
+}
+
+func (r *Router) gitPush(w http.ResponseWriter, req *http.Request) {
+	r.gitSimpleBody(w, req, "push")
+}
+
+func (r *Router) gitStash(w http.ResponseWriter, req *http.Request) {
+	switch req.Method {
+	case http.MethodGet:
+		q := req.URL.Query()
+		result, err := r.services.Git.Stashes(q.Get("projectId"), q.Get("worktreeId"))
+		writeResult(w, result, err)
+	case http.MethodPost:
+		var body struct{ ProjectID, WorktreeID, Message string }
+		if !decode(w, req, &body) {
+			return
+		}
+		args := []string{"stash", "push", "-u"}
+		if body.Message != "" {
+			args = append(args, "-m", body.Message)
+		}
+		out, err := r.services.Git.Run(body.ProjectID, body.WorktreeID, args...)
+		writeResult(w, map[string]any{"ok": true, "output": out}, err)
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (r *Router) gitStashApply(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		ProjectID, WorktreeID, Reference string
+		Drop                             bool
+	}
+	if !decode(w, req, &body) {
+		return
+	}
+	action := "apply"
+	if body.Drop {
+		action = "pop"
+	}
+	args := []string{"stash", action}
+	if body.Reference != "" {
+		args = append(args, body.Reference)
+	}
+	out, err := r.services.Git.Run(body.ProjectID, body.WorktreeID, args...)
+	writeResult(w, map[string]any{"ok": true, "output": out}, err)
+}
+
+func (r *Router) gitSimpleBody(w http.ResponseWriter, req *http.Request, command string) {
+	var body struct{ ProjectID, WorktreeID string }
+	if !decode(w, req, &body) {
+		return
+	}
+	out, err := r.services.Git.Run(body.ProjectID, body.WorktreeID, command)
+	writeResult(w, map[string]any{"ok": true, "output": out}, err)
+}
+
+func (r *Router) terminalPanes(w http.ResponseWriter, req *http.Request) {
+	switch req.Method {
+	case http.MethodGet:
+		writeJSON(w, r.services.Terminal.List())
+	case http.MethodPost:
+		var body struct {
+			ProjectID string
+			Rows      uint16
+			Cols      uint16
+		}
+		if !decode(w, req, &body) {
+			return
+		}
+		if body.Rows == 0 {
+			body.Rows = 30
+		}
+		if body.Cols == 0 {
+			body.Cols = 100
+		}
+		pane, err := r.services.Terminal.Create(body.ProjectID, body.Rows, body.Cols)
+		writeResult(w, pane, err)
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (r *Router) terminalPaneByID(w http.ResponseWriter, req *http.Request) {
+	path := strings.TrimPrefix(req.URL.Path, "/api/terminal/panes/")
+	parts := strings.Split(path, "/")
+	id := parts[0]
+	action := ""
+	if len(parts) > 1 {
+		action = parts[1]
+	}
+	switch {
+	case req.Method == http.MethodGet && action == "snapshot":
+		result, err := r.services.Terminal.Snapshot(id)
+		writeResult(w, result, err)
+	case req.Method == http.MethodPost && action == "input":
+		var body struct{ Data, Encoding string }
+		if !decode(w, req, &body) {
+			return
+		}
+		writeResult(w, map[string]bool{"ok": true}, r.services.Terminal.Input(id, body.Data))
+	case req.Method == http.MethodPost && action == "resize":
+		var body struct{ Rows, Cols uint16 }
+		if !decode(w, req, &body) {
+			return
+		}
+		writeResult(w, map[string]bool{"ok": true}, r.services.Terminal.Resize(id, body.Rows, body.Cols))
+	case req.Method == http.MethodDelete:
+		if err := r.services.Terminal.Close(id); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (r *Router) conversations(w http.ResponseWriter, req *http.Request) {
+	switch req.Method {
+	case http.MethodGet:
+		writeJSON(w, r.services.Chat.ListConversations())
+	case http.MethodPost:
+		var body struct{ ProjectID, Title string }
+		if !decode(w, req, &body) {
+			return
+		}
+		conversation, err := r.services.Chat.CreateConversation(body.ProjectID, body.Title)
+		writeResult(w, conversation, err)
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (r *Router) conversationByID(w http.ResponseWriter, req *http.Request) {
+	rest := strings.TrimPrefix(req.URL.Path, "/api/conversations/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "conversation id is required")
+		return
+	}
+	id := parts[0]
+	action := ""
+	if len(parts) > 1 {
+		action = parts[1]
+	}
+	switch {
+	case req.Method == http.MethodGet && action == "messages":
+		writeJSON(w, r.services.Chat.Messages(id))
+	case req.Method == http.MethodPost && action == "messages":
+		var body struct{ Content, Source string }
+		if !decode(w, req, &body) {
+			return
+		}
+		result, err := r.services.Chat.Send(id, body.Content, body.Source)
+		writeResult(w, result, err)
+	case req.Method == http.MethodPost && action == "agent" && len(parts) == 3 && parts[2] == "messages":
+		var body struct {
+			ID      string         `json:"id"`
+			Role    string         `json:"role"`
+			Kind    string         `json:"kind"`
+			Content string         `json:"content"`
+			TurnID  string         `json:"turnId"`
+			Source  string         `json:"source"`
+			Status  string         `json:"status"`
+			Payload map[string]any `json:"payload"`
+		}
+		if !decode(w, req, &body) {
+			return
+		}
+		message, err := r.services.Chat.AddAgentMessage(id, domain.ChatMessage{
+			ID:      body.ID,
+			Role:    body.Role,
+			Kind:    body.Kind,
+			Content: body.Content,
+			TurnID:  body.TurnID,
+			Source:  body.Source,
+			Status:  body.Status,
+			Payload: body.Payload,
+		})
+		writeResult(w, message, err)
+	case req.Method == http.MethodPatch && action == "agent" && len(parts) == 4 && parts[2] == "messages":
+		var body struct {
+			Delta   string         `json:"delta"`
+			Status  string         `json:"status"`
+			Payload map[string]any `json:"payload"`
+		}
+		if !decode(w, req, &body) {
+			return
+		}
+		message, err := r.services.Chat.AppendMessageDelta(id, parts[3], body.Delta, body.Status, body.Payload)
+		writeResult(w, message, err)
+	case req.Method == http.MethodPut && action == "agent" && len(parts) == 4 && parts[2] == "messages":
+		var body struct {
+			Status  string         `json:"status"`
+			Payload map[string]any `json:"payload"`
+		}
+		if !decode(w, req, &body) {
+			return
+		}
+		message, err := r.services.Chat.UpdateMessageStatus(id, parts[3], body.Status, body.Payload)
+		writeResult(w, message, err)
+	case req.Method == http.MethodPost && action == "turns" && len(parts) == 4 && parts[3] == "complete":
+		var body struct{ Status string }
+		if !decode(w, req, &body) {
+			return
+		}
+		writeResult(w, map[string]bool{"ok": true}, r.services.Chat.CompleteTurn(id, parts[2], body.Status))
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (r *Router) agentSessions(w http.ResponseWriter, req *http.Request) {
+	switch req.Method {
+	case http.MethodGet:
+		writeJSON(w, r.services.Agent.Sessions(req.URL.Query().Get("conversationId")))
+	case http.MethodPost:
+		var body struct {
+			ConversationID string `json:"conversationId"`
+			PaneID         string `json:"paneId"`
+			AgentType      string `json:"agentType"`
+		}
+		if !decode(w, req, &body) {
+			return
+		}
+		session, err := r.services.Agent.Bind(body.ConversationID, body.PaneID, body.AgentType)
+		writeResult(w, session, err)
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (r *Router) agentSessionByID(w http.ResponseWriter, req *http.Request) {
+	rest := strings.TrimPrefix(req.URL.Path, "/api/agent/sessions/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "agent session id is required")
+		return
+	}
+	id := parts[0]
+	action := ""
+	if len(parts) > 1 {
+		action = parts[1]
+	}
+	switch {
+	case req.Method == http.MethodPut && action == "":
+		var body struct {
+			PaneID    string `json:"paneId"`
+			AgentType string `json:"agentType"`
+			Status    string `json:"status"`
+		}
+		if !decode(w, req, &body) {
+			return
+		}
+		session, err := r.services.Agent.Update(id, body.PaneID, body.AgentType, body.Status)
+		writeResult(w, session, err)
+	case req.Method == http.MethodPost && action == "lock":
+		var body struct {
+			Owner           string `json:"owner"`
+			TurnID          string `json:"turnId"`
+			ExpectedVersion *int64 `json:"expectedVersion"`
+		}
+		if !decode(w, req, &body) {
+			return
+		}
+		session, err := r.services.Agent.AcquireLock(id, body.Owner, body.TurnID, body.ExpectedVersion)
+		writeResult(w, session, err)
+	case req.Method == http.MethodPost && action == "release":
+		var body struct {
+			Owner  string `json:"owner"`
+			Status string `json:"status"`
+		}
+		if !decode(w, req, &body) {
+			return
+		}
+		session, err := r.services.Agent.ReleaseLock(id, body.Owner, body.Status)
+		writeResult(w, session, err)
+	case req.Method == http.MethodPost && action == "cancel":
+		var body struct{ Owner string }
+		if !decode(w, req, &body) {
+			return
+		}
+		session, err := r.services.Agent.Cancel(id, body.Owner)
+		writeResult(w, session, err)
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (r *Router) websocket(w http.ResponseWriter, req *http.Request) {
+	conn, err := r.upgrader.Upgrade(w, req, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	ch := r.services.Events.Subscribe()
+	defer r.services.Events.Unsubscribe(ch)
+	for event := range ch {
+		bytes, err := events.Marshal(event)
+		if err != nil {
+			continue
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, bytes); err != nil {
+			return
+		}
+	}
+}
+
+func (r *Router) relayWebsocket(w http.ResponseWriter, req *http.Request) {
+	conn, err := r.upgrader.Upgrade(w, req, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	ch := r.services.Events.Subscribe()
+	defer r.services.Events.Unsubscribe(ch)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			_, bytes, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var event domain.Event
+			if err := json.Unmarshal(bytes, &event); err != nil || event.Event == "" {
+				continue
+			}
+			if event.Payload == nil {
+				event.Payload = map[string]any{}
+			}
+			r.services.Events.Publish(event.Event, event.Payload)
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		case event := <-ch:
+			bytes, err := events.Marshal(event)
+			if err != nil {
+				continue
+			}
+			if err := conn.WriteMessage(websocket.TextMessage, bytes); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func decode(w http.ResponseWriter, req *http.Request, target any) bool {
+	if err := json.NewDecoder(req.Body).Decode(target); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return false
+	}
+	return true
+}
+
+func writeResult(w http.ResponseWriter, value any, err error) {
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, "bad_request", err.Error())
+		return
+	}
+	writeJSON(w, value)
+}
+
+var errNotFound = errors.New("not found")
+
+func writeJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "message": message})
+}
+
+func methodNotAllowed(w http.ResponseWriter) {
+	writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+}
+
+func enableCORS(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+}

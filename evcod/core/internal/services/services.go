@@ -1,0 +1,1575 @@
+package services
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"mime"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	pty "github.com/aymanbagabas/go-pty"
+
+	"evcod/core/internal/domain"
+	"evcod/core/internal/events"
+	"evcod/core/internal/platform"
+	"evcod/core/internal/store"
+)
+
+type Services struct {
+	Store     *store.Store
+	Runtime   platform.Runtime
+	Events    *events.Hub
+	Projects  *ProjectService
+	Files     *FileService
+	Git       *GitService
+	Terminal  *TerminalService
+	Chat      *ChatService
+	Agent     *AgentService
+	Workspace *WorkspaceService
+	Keys      *KeyService
+}
+
+func New(st *store.Store, runtime platform.Runtime, hub *events.Hub) *Services {
+	s := &Services{Store: st, Runtime: runtime, Events: hub}
+	s.Keys = &KeyService{store: st}
+	s.Projects = &ProjectService{store: st}
+	s.Files = &FileService{store: st}
+	s.Git = &GitService{store: st}
+	s.Terminal = NewTerminalService(st, runtime, hub)
+	s.Chat = &ChatService{store: st, events: hub}
+	s.Agent = &AgentService{store: st, events: hub}
+	s.Workspace = &WorkspaceService{store: st}
+	return s
+}
+
+type KeyService struct {
+	store *store.Store
+}
+
+func (s *KeyService) EnsureAPIKey() (string, error) { return s.store.EnsureAPIKey() }
+func (s *KeyService) RotateAPIKey() (string, error) { return s.store.RotateAPIKey() }
+func (s *KeyService) CheckAPIKey(key string) bool   { return s.store.CheckAPIKey(key) }
+
+type ProjectService struct {
+	store *store.Store
+}
+
+func (s *ProjectService) List() []domain.Project {
+	return s.store.Projects()
+}
+
+func (s *ProjectService) Add(name, rawPath string) (domain.Project, error) {
+	if strings.TrimSpace(name) == "" || strings.TrimSpace(rawPath) == "" {
+		return domain.Project{}, errors.New("name and path are required")
+	}
+	abs, err := filepath.Abs(rawPath)
+	if err != nil {
+		return domain.Project{}, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return domain.Project{}, err
+	}
+	if !info.IsDir() {
+		return domain.Project{}, errors.New("project path must be a directory")
+	}
+	now := store.Now()
+	project := domain.Project{ID: store.ID(), Name: name, Path: abs, CreatedAt: now, UpdatedAt: now}
+	if err := s.store.UpsertProject(project); err != nil {
+		return domain.Project{}, err
+	}
+	branch := gitBranch(abs)
+	primary := domain.Worktree{
+		ID:             store.ID(),
+		ProjectID:      project.ID,
+		Name:           filepath.Base(abs),
+		Path:           abs,
+		Branch:         branch,
+		IsPrimary:      true,
+		CanBeRemoved:   false,
+		ManagedByEvcod: false,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	_ = s.store.UpsertWorktree(primary)
+	return project, nil
+}
+
+func (s *ProjectService) Delete(id string) error {
+	return s.store.DeleteProject(id)
+}
+
+func (s *ProjectService) Root(projectID, worktreeID string) (string, error) {
+	if worktreeID != "" {
+		tree, ok := s.store.Worktree(worktreeID)
+		if !ok {
+			return "", errors.New("worktree not found")
+		}
+		return tree.Path, nil
+	}
+	project, ok := s.store.Project(projectID)
+	if !ok {
+		return "", errors.New("project not found")
+	}
+	return project.Path, nil
+}
+
+type WorkspaceService struct {
+	store *store.Store
+}
+
+func (s *WorkspaceService) Worktrees(projectID string) []domain.Worktree {
+	items := s.store.Worktrees(projectID)
+	if len(items) == 0 {
+		if project, ok := s.store.Project(projectID); ok {
+			now := store.Now()
+			tree := domain.Worktree{
+				ID:             store.ID(),
+				ProjectID:      project.ID,
+				Name:           filepath.Base(project.Path),
+				Path:           project.Path,
+				Branch:         gitBranch(project.Path),
+				IsPrimary:      true,
+				CanBeRemoved:   false,
+				ManagedByEvcod: false,
+				CreatedAt:      now,
+				UpdatedAt:      now,
+			}
+			_ = s.store.UpsertWorktree(tree)
+			items = []domain.Worktree{tree}
+		}
+	}
+	return items
+}
+
+func (s *WorkspaceService) Refresh(projectID string) []domain.Worktree {
+	_ = s.syncGitWorktrees(projectID)
+	return s.Worktrees(projectID)
+}
+
+func (s *WorkspaceService) CreateWorktree(projectID, name, path, branch, baseBranch string, createBranch bool) (domain.Worktree, error) {
+	project, ok := s.store.Project(projectID)
+	if !ok {
+		return domain.Worktree{}, errors.New("project not found")
+	}
+	if path == "" {
+		return domain.Worktree{}, errors.New("path is required")
+	}
+	if strings.TrimSpace(branch) == "" {
+		return domain.Worktree{}, errors.New("branch is required")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return domain.Worktree{}, err
+	}
+	args := []string{"worktree", "add"}
+	if createBranch {
+		args = append(args, "-b", branch, abs)
+		if baseBranch != "" {
+			args = append(args, baseBranch)
+		}
+	} else {
+		args = append(args, abs, branch)
+	}
+	if _, err := runGit(project.Path, args...); err != nil {
+		return domain.Worktree{}, err
+	}
+	now := store.Now()
+	actualBranch := optional(branch)
+	if detected := gitBranch(abs); detected != nil {
+		actualBranch = detected
+	}
+	tree := domain.Worktree{
+		ID:             store.ID(),
+		ProjectID:      projectID,
+		Name:           firstNonEmpty(name, filepath.Base(abs)),
+		Path:           abs,
+		Branch:         actualBranch,
+		IsPrimary:      false,
+		CanBeRemoved:   true,
+		ManagedByEvcod: true,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	return tree, s.store.UpsertWorktree(tree)
+}
+
+func (s *WorkspaceService) DeleteWorktree(id string) error {
+	tree, ok := s.store.Worktree(id)
+	if !ok {
+		return errors.New("worktree not found")
+	}
+	if tree.IsPrimary {
+		return errors.New("primary worktree cannot be removed")
+	}
+	if tree.ManagedByEvcod {
+		if project, ok := s.store.Project(tree.ProjectID); ok {
+			if _, err := os.Stat(tree.Path); err == nil {
+				if _, err := runGit(project.Path, "worktree", "remove", "--force", tree.Path); err != nil {
+					return err
+				}
+			}
+			_, _ = runGit(project.Path, "worktree", "prune")
+		}
+	}
+	return s.store.DeleteWorktree(id)
+}
+
+func (s *WorkspaceService) syncGitWorktrees(projectID string) error {
+	project, ok := s.store.Project(projectID)
+	if !ok {
+		return errors.New("project not found")
+	}
+	output, err := runGit(project.Path, "worktree", "list", "--porcelain")
+	if err != nil {
+		return err
+	}
+	existing := s.store.Worktrees(projectID)
+	byPath := map[string]domain.Worktree{}
+	for _, tree := range existing {
+		byPath[filepath.Clean(tree.Path)] = tree
+	}
+	now := store.Now()
+	seen := map[string]bool{}
+	for _, item := range parseGitWorktreeList(output) {
+		cleanPath := filepath.Clean(item.path)
+		seen[cleanPath] = true
+		tree, ok := byPath[cleanPath]
+		if !ok {
+			tree = domain.Worktree{
+				ID:             store.ID(),
+				ProjectID:      projectID,
+				Name:           filepath.Base(cleanPath),
+				Path:           cleanPath,
+				IsPrimary:      samePath(cleanPath, project.Path),
+				CanBeRemoved:   !samePath(cleanPath, project.Path),
+				ManagedByEvcod: false,
+				CreatedAt:      now,
+			}
+		}
+		tree.Path = cleanPath
+		tree.Branch = optional(item.branch)
+		tree.UpdatedAt = now
+		if tree.IsPrimary {
+			tree.CanBeRemoved = false
+		}
+		_ = s.store.UpsertWorktree(tree)
+	}
+	for _, tree := range existing {
+		cleanPath := filepath.Clean(tree.Path)
+		if tree.IsPrimary || seen[cleanPath] {
+			continue
+		}
+		if tree.ManagedByEvcod {
+			_ = s.store.DeleteWorktree(tree.ID)
+			continue
+		}
+		if _, err := os.Stat(cleanPath); os.IsNotExist(err) {
+			_ = s.store.DeleteWorktree(tree.ID)
+		}
+	}
+	return nil
+}
+
+func (s *WorkspaceService) ListTabs(projectID, worktreeID string) []domain.WorkspaceTab {
+	return s.store.WorkspaceTabs(projectID, optional(worktreeID))
+}
+
+func (s *WorkspaceService) CreateTab(projectID, worktreeID, kind, title, path string) (domain.WorkspaceTab, error) {
+	if _, ok := s.store.Project(projectID); !ok {
+		return domain.WorkspaceTab{}, errors.New("project not found")
+	}
+	now := store.Now()
+	tab := domain.WorkspaceTab{
+		ID:         store.ID(),
+		ProjectID:  projectID,
+		WorktreeID: optional(worktreeID),
+		Kind:       firstNonEmpty(kind, "terminal"),
+		Title:      firstNonEmpty(title, "Untitled"),
+		Path:       optional(path),
+		Active:     true,
+		Pinned:     false,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	return tab, s.store.UpsertWorkspaceTab(tab)
+}
+
+func (s *WorkspaceService) UpdateTab(id string, patch map[string]any) error {
+	tab, ok := s.store.WorkspaceTab(id)
+	if !ok {
+		return errors.New("workspace tab not found")
+	}
+	if value, ok := patch["title"].(string); ok {
+		tab.Title = value
+	}
+	if value, ok := patch["active"].(bool); ok {
+		tab.Active = value
+	}
+	if value, ok := patch["pinned"].(bool); ok {
+		tab.Pinned = value
+	}
+	if value, ok := patch["color"].(string); ok {
+		tab.Color = &value
+	}
+	tab.UpdatedAt = store.Now()
+	return s.store.UpsertWorkspaceTab(tab)
+}
+
+func (s *WorkspaceService) DeleteTab(id string) error {
+	return s.store.DeleteWorkspaceTab(id)
+}
+
+type FileService struct {
+	store *store.Store
+}
+
+func (s *FileService) List(projectID, worktreeID, rel string) ([]domain.FileEntry, error) {
+	root, target, err := s.paths(projectID, worktreeID, rel)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return nil, err
+	}
+	gitMap := gitStatusMap(root)
+	out := make([]domain.FileEntry, 0, len(entries))
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			return nil, err
+		}
+		full := filepath.Join(target, entry.Name())
+		relative := slash(relativePath(root, full))
+		mod := info.ModTime().UTC().Format(time.RFC3339Nano)
+		item := domain.FileEntry{
+			Name:       entry.Name(),
+			Path:       relative,
+			IsDir:      entry.IsDir(),
+			Size:       info.Size(),
+			ModifiedAt: &mod,
+		}
+		if status := gitMap[relative]; status != "" {
+			item.GitStatus = &status
+		}
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsDir != out[j].IsDir {
+			return out[i].IsDir
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out, nil
+}
+
+func (s *FileService) Browse(path string) (domain.DirectoryListing, error) {
+	if path == "" {
+		home, _ := os.UserHomeDir()
+		entries := []domain.DirectoryEntry{}
+		for _, candidate := range []string{home, filepath.VolumeName(home) + string(filepath.Separator), "/"} {
+			if candidate == "" {
+				continue
+			}
+			if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+				entries = append(entries, domain.DirectoryEntry{Name: displayName(candidate), Path: candidate, IsDir: true})
+			}
+		}
+		return domain.DirectoryListing{Path: "", Entries: entries}, nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return domain.DirectoryListing{}, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return domain.DirectoryListing{}, err
+	}
+	if !info.IsDir() {
+		return domain.DirectoryListing{}, errors.New("path must be a directory")
+	}
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		return domain.DirectoryListing{}, err
+	}
+	out := make([]domain.DirectoryEntry, 0)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			out = append(out, domain.DirectoryEntry{Name: entry.Name(), Path: filepath.Join(abs, entry.Name()), IsDir: true})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
+	parent := filepath.Dir(abs)
+	if parent == abs {
+		return domain.DirectoryListing{Path: abs, Entries: out}, nil
+	}
+	return domain.DirectoryListing{Path: abs, Parent: &parent, Entries: out}, nil
+}
+
+func (s *FileService) Read(projectID, worktreeID, rel string) (map[string]any, error) {
+	_, target, err := s.paths(projectID, worktreeID, rel)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, errors.New("path is a directory")
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		return nil, err
+	}
+	mimeType := mime.TypeByExtension(strings.ToLower(filepath.Ext(target)))
+	isImage := strings.HasPrefix(mimeType, "image/")
+	if isImage {
+		return map[string]any{
+			"path": rel, "content": base64.StdEncoding.EncodeToString(data), "encoding": "base64",
+			"size": info.Size(), "binary": true, "image": true, "mime": mimeType, "tooLarge": false,
+		}, nil
+	}
+	if !utf8.Valid(data) || bytes.Contains(data, []byte{0}) {
+		return map[string]any{
+			"path": rel, "content": "", "encoding": "none", "size": info.Size(),
+			"binary": true, "image": false, "tooLarge": false,
+		}, nil
+	}
+	return map[string]any{
+		"path": rel, "content": string(data), "encoding": "utf8", "size": info.Size(),
+		"binary": false, "image": false, "tooLarge": false,
+	}, nil
+}
+
+func (s *FileService) Write(projectID, worktreeID, rel, content string) error {
+	_, target, err := s.paths(projectID, worktreeID, rel)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(target, []byte(content), 0o644)
+}
+
+func (s *FileService) Create(projectID, worktreeID, rel, content string) error {
+	_, target, err := s.paths(projectID, worktreeID, rel)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(target); err == nil {
+		return errors.New("file already exists")
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(target, []byte(content), 0o644)
+}
+
+func (s *FileService) Mkdir(projectID, worktreeID, rel string) error {
+	_, target, err := s.paths(projectID, worktreeID, rel)
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(target, 0o755)
+}
+
+func (s *FileService) Rename(projectID, worktreeID, from, to string) error {
+	_, source, err := s.paths(projectID, worktreeID, from)
+	if err != nil {
+		return err
+	}
+	_, target, err := s.paths(projectID, worktreeID, to)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	return retryFileOperation(func() error {
+		return os.Rename(source, target)
+	})
+}
+
+func (s *FileService) Delete(projectID, worktreeID, rel string) error {
+	_, target, err := s.paths(projectID, worktreeID, rel)
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(target)
+}
+
+func (s *FileService) Search(projectID, worktreeID, rel, query string) ([]map[string]any, error) {
+	root, target, err := s.paths(projectID, worktreeID, rel)
+	if err != nil {
+		return nil, err
+	}
+	query = strings.ToLower(query)
+	hits := []map[string]any{}
+	err = filepath.WalkDir(target, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() || len(hits) >= 200 {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !utf8.Valid(data) || bytes.Contains(data, []byte{0}) {
+			return nil
+		}
+		for index, line := range strings.Split(string(data), "\n") {
+			if strings.Contains(strings.ToLower(line), query) {
+				hits = append(hits, map[string]any{"path": slash(relativePath(root, path)), "line": index + 1, "preview": strings.TrimSpace(line)})
+				break
+			}
+		}
+		return nil
+	})
+	return hits, err
+}
+
+func (s *FileService) paths(projectID, worktreeID, rel string) (string, string, error) {
+	root, err := projectRoot(s.store, projectID, worktreeID)
+	if err != nil {
+		return "", "", err
+	}
+	target, err := safeJoin(root, rel)
+	return root, target, err
+}
+
+type GitService struct {
+	store *store.Store
+}
+
+func (s *GitService) Status(projectID, worktreeID string) (domain.GitStatus, error) {
+	root, err := projectRoot(s.store, projectID, worktreeID)
+	if err != nil {
+		return domain.GitStatus{}, err
+	}
+	branch := ""
+	if value := gitBranch(root); value != nil {
+		branch = *value
+	}
+	output, _ := runGit(root, "status", "--porcelain=v1", "--branch", "--untracked-files=all")
+	status := domain.GitStatus{Branch: branch, Files: []domain.GitFileStatus{}}
+	for _, line := range strings.Split(output, "\n") {
+		if strings.HasPrefix(line, "## ") {
+			status.Branch, status.Ahead, status.Behind = parseBranchLine(line)
+			continue
+		}
+		if len(line) < 4 {
+			continue
+		}
+		idx, wt := string(line[0]), string(line[1])
+		path := strings.TrimSpace(line[3:])
+		if strings.Contains(path, " -> ") {
+			parts := strings.Split(path, " -> ")
+			path = parts[len(parts)-1]
+		}
+		status.Files = append(status.Files, domain.GitFileStatus{Path: path, Index: idx, Worktree: wt, Status: statusLabel(idx, wt), Staged: idx != " " && idx != "?"})
+	}
+	return status, nil
+}
+
+func (s *GitService) Diff(projectID, worktreeID, path string, staged bool) (string, error) {
+	root, err := projectRoot(s.store, projectID, worktreeID)
+	if err != nil {
+		return "", err
+	}
+	args := []string{"diff"}
+	if staged {
+		args = append(args, "--cached")
+	}
+	if path != "" {
+		args = append(args, "--", path)
+	}
+	return runGit(root, args...)
+}
+
+func (s *GitService) Branches(projectID, worktreeID string) ([]domain.GitBranch, error) {
+	root, err := projectRoot(s.store, projectID, worktreeID)
+	if err != nil {
+		return nil, err
+	}
+	output, _ := runGit(root, "branch", "--list")
+	branches := []domain.GitBranch{}
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		current := strings.HasPrefix(line, "*")
+		name := strings.TrimSpace(strings.TrimPrefix(line, "*"))
+		branches = append(branches, domain.GitBranch{Name: name, Current: current})
+	}
+	return branches, nil
+}
+
+func (s *GitService) Log(projectID, worktreeID string, limit int) ([]domain.GitCommit, error) {
+	root, err := projectRoot(s.store, projectID, worktreeID)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 60
+	}
+	format := "%H%x1f%h%x1f%an%x1f%ae%x1f%cI%x1f%cr%x1f%s%x1e"
+	output, err := runGit(root, "log", "-n"+strconv.Itoa(limit), "--pretty=format:"+format)
+	if err != nil {
+		return []domain.GitCommit{}, nil
+	}
+	commits := []domain.GitCommit{}
+	for _, record := range strings.Split(output, "\x1e") {
+		fields := strings.Split(strings.TrimSpace(record), "\x1f")
+		if len(fields) < 7 {
+			continue
+		}
+		commits = append(commits, domain.GitCommit{Hash: fields[0], ShortHash: fields[1], Author: fields[2], Email: fields[3], Date: fields[4], RelativeDate: fields[5], Subject: fields[6]})
+	}
+	return commits, nil
+}
+
+func (s *GitService) Run(projectID, worktreeID string, args ...string) (string, error) {
+	root, err := projectRoot(s.store, projectID, worktreeID)
+	if err != nil {
+		return "", err
+	}
+	return runGit(root, args...)
+}
+
+func (s *GitService) Stashes(projectID, worktreeID string) ([]domain.GitStashEntry, error) {
+	root, err := projectRoot(s.store, projectID, worktreeID)
+	if err != nil {
+		return nil, err
+	}
+	output, _ := runGit(root, "stash", "list")
+	stashes := []domain.GitStashEntry{}
+	for _, line := range strings.Split(output, "\n") {
+		if !strings.HasPrefix(line, "stash@{") {
+			continue
+		}
+		end := strings.Index(line, "}")
+		idx, _ := strconv.Atoi(line[len("stash@{"):end])
+		stashes = append(stashes, domain.GitStashEntry{Index: idx, Reference: line[:end+1], Message: strings.TrimSpace(strings.TrimPrefix(line[end+2:], ":"))})
+	}
+	return stashes, nil
+}
+
+type TerminalService struct {
+	store   *store.Store
+	runtime platform.Runtime
+	events  *events.Hub
+	mu      sync.RWMutex
+	panes   map[string]*terminalPane
+}
+
+type terminalPane struct {
+	dto    domain.TerminalPane
+	output bytes.Buffer
+	pty    pty.Pty
+	cmd    *pty.Cmd
+}
+
+func NewTerminalService(st *store.Store, runtime platform.Runtime, hub *events.Hub) *TerminalService {
+	service := &TerminalService{store: st, runtime: runtime, events: hub, panes: map[string]*terminalPane{}}
+	// Persisted panes survive a restart as records, but their shell processes do
+	// not. Mark them exited and leave pty nil; they are revived on demand the
+	// first time the UI attaches (snapshot) or sends input.
+	for _, pane := range st.TerminalPanes() {
+		pane.Status = "exited"
+		service.panes[pane.ID] = &terminalPane{dto: pane}
+		_ = st.UpsertTerminalPane(pane)
+	}
+	return service
+}
+
+func (s *TerminalService) List() []domain.TerminalPane {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]domain.TerminalPane, 0, len(s.panes))
+	for _, pane := range s.panes {
+		out = append(out, pane.dto)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt < out[j].CreatedAt })
+	return out
+}
+
+func (s *TerminalService) Create(projectID string, rows, cols uint16) (domain.TerminalPane, error) {
+	cwd, err := projectRoot(s.store, projectID, "")
+	if err != nil {
+		if projectID != "" {
+			return domain.TerminalPane{}, err
+		}
+		cwd, _ = os.Getwd()
+	}
+	now := store.Now()
+	title := filepath.Base(cwd)
+	pane := domain.TerminalPane{ID: store.ID(), ProjectID: optional(projectID), Title: firstNonEmpty(title, "Terminal"), CWD: cwd, Rows: rows, Cols: cols, CreatedAt: now, Status: "running"}
+	instance := &terminalPane{dto: pane}
+	session, err := s.startTerminal(cwd, rows, cols, pane.ID)
+	if err != nil {
+		return domain.TerminalPane{}, err
+	}
+	instance.pty = session.pty
+	instance.cmd = session.cmd
+	s.mu.Lock()
+	s.panes[pane.ID] = instance
+	s.mu.Unlock()
+	_ = s.store.UpsertTerminalPane(pane)
+	s.events.Publish("paneOwnershipChanged", map[string]any{"pane": pane, "status": "created"})
+	// A ready sentinel that the shell's own screen-clear wipes visually but which
+	// remains in the snapshot buffer so callers can detect an attached terminal.
+	_ = s.emitTerminalOutput(pane.ID, []byte("evcod Go terminal\r\n"))
+	go s.streamTerminal(pane.ID, session.pty)
+	go s.waitTerminal(pane.ID, session.cmd)
+	return pane, nil
+}
+
+// ensureAlive lazily (re)spawns a shell for a pane whose process is gone — e.g.
+// a pane restored after a core restart, or one whose shell exited. It is safe to
+// call repeatedly; it is a no-op when the pane already has a live pty.
+func (s *TerminalService) ensureAlive(id string) error {
+	s.mu.Lock()
+	pane, ok := s.panes[id]
+	if !ok {
+		s.mu.Unlock()
+		return errors.New("terminal pane not found")
+	}
+	if pane.pty != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	cwd, rows, cols := pane.dto.CWD, pane.dto.Rows, pane.dto.Cols
+	if rows == 0 {
+		rows = 30
+	}
+	if cols == 0 {
+		cols = 100
+	}
+	s.mu.Unlock()
+
+	session, err := s.startTerminal(cwd, rows, cols, id)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	pane, ok = s.panes[id]
+	if !ok || pane.pty != nil {
+		// The pane vanished or another caller revived it first; discard ours.
+		s.mu.Unlock()
+		_ = session.pty.Close()
+		if session.cmd != nil && session.cmd.Process != nil {
+			_ = session.cmd.Process.Kill()
+		}
+		if !ok {
+			return errors.New("terminal pane not found")
+		}
+		return nil
+	}
+	pane.pty = session.pty
+	pane.cmd = session.cmd
+	pane.dto.Status = "running"
+	pane.dto.Rows = rows
+	pane.dto.Cols = cols
+	pane.output.Reset()
+	dto := pane.dto
+	_ = s.store.UpsertTerminalPane(dto)
+	s.mu.Unlock()
+	s.events.Publish("paneOwnershipChanged", map[string]any{"pane": dto, "status": "revived"})
+	_ = s.emitTerminalOutput(id, []byte("evcod Go terminal\r\n"))
+	go s.streamTerminal(id, session.pty)
+	go s.waitTerminal(id, session.cmd)
+	return nil
+}
+
+func (s *TerminalService) Input(id, data string) error {
+	if data == "" {
+		return nil
+	}
+	if err := s.ensureAlive(id); err != nil {
+		return err
+	}
+	s.mu.RLock()
+	pane, ok := s.panes[id]
+	s.mu.RUnlock()
+	if !ok {
+		return errors.New("terminal pane not found")
+	}
+	if pane.pty == nil {
+		return errors.New("terminal input is not available")
+	}
+	if _, err := pane.pty.Write([]byte(data)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *TerminalService) emitTerminalOutput(id string, frame []byte) error {
+	s.mu.Lock()
+	pane, ok := s.panes[id]
+	if !ok {
+		s.mu.Unlock()
+		return errors.New("terminal pane not found")
+	}
+	pane.output.Write(frame)
+	if pane.output.Len() > 256*1024 {
+		bytes := pane.output.Bytes()
+		pane.output.Reset()
+		pane.output.Write(bytes[len(bytes)-256*1024:])
+	}
+	s.mu.Unlock()
+	s.events.Publish("terminalOutput", map[string]any{"paneId": id, "data": base64.StdEncoding.EncodeToString(frame), "encoding": "base64", "timestamp": store.Now()})
+	return nil
+}
+
+type terminalSession struct {
+	pty pty.Pty
+	cmd *pty.Cmd
+}
+
+// startTerminal spawns an interactive shell attached to a real pseudo-terminal.
+// go-pty uses a ConPTY on Windows and a unix PTY elsewhere, so the shell echoes
+// keystrokes and renders TUIs correctly on every platform — unlike a raw pipe,
+// which gives no echo and line-buffers input.
+func (s *TerminalService) startTerminal(cwd string, rows, cols uint16, paneID string) (terminalSession, error) {
+	if rows == 0 {
+		rows = 30
+	}
+	if cols == 0 {
+		cols = 100
+	}
+	ptmx, err := pty.New()
+	if err != nil {
+		return terminalSession{}, err
+	}
+	shell := s.runtime.DefaultShell()
+	cmd := ptmx.Command(shell, shellArgs(shell)...)
+	cmd.Dir = cwd
+	cmd.Env = terminalEnv(paneID)
+	// Size the console before the child starts so its first paint matches the UI.
+	_ = ptmx.Resize(int(cols), int(rows))
+	if err := cmd.Start(); err != nil {
+		_ = ptmx.Close()
+		return terminalSession{}, err
+	}
+	return terminalSession{pty: ptmx, cmd: cmd}, nil
+}
+
+func (s *TerminalService) streamTerminal(id string, reader io.Reader) {
+	buffer := make([]byte, 4096)
+	for {
+		n, err := reader.Read(buffer)
+		if n > 0 {
+			_ = s.emitTerminalOutput(id, buffer[:n])
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				_ = s.emitTerminalOutput(id, []byte(fmt.Sprintf("\r\nterminal closed: %v\r\n", err)))
+			}
+			return
+		}
+	}
+}
+
+func (s *TerminalService) waitTerminal(id string, cmd *pty.Cmd) {
+	if cmd == nil {
+		return
+	}
+	waitErr := cmd.Wait()
+	s.mu.Lock()
+	pane, ok := s.panes[id]
+	if ok {
+		pane.dto.Status = "exited"
+		if pane.pty != nil {
+			_ = pane.pty.Close()
+			pane.pty = nil
+		}
+		pane.cmd = nil
+		_ = s.store.UpsertTerminalPane(pane.dto)
+	}
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+	if waitErr != nil {
+		_ = s.emitTerminalOutput(id, []byte(fmt.Sprintf("\r\n[process exited: %v]\r\n", waitErr)))
+	} else {
+		_ = s.emitTerminalOutput(id, []byte("\r\n[process exited]\r\n"))
+	}
+	s.events.Publish("paneOwnershipChanged", map[string]any{"paneId": id, "status": "exited", "timestamp": store.Now()})
+}
+
+func (s *TerminalService) Snapshot(id string) (map[string]any, error) {
+	if err := s.ensureAlive(id); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	pane, ok := s.panes[id]
+	if !ok {
+		return nil, errors.New("terminal pane not found")
+	}
+	return map[string]any{"paneId": id, "data": base64.StdEncoding.EncodeToString(pane.output.Bytes()), "encoding": "base64"}, nil
+}
+
+func (s *TerminalService) Resize(id string, rows, cols uint16) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pane, ok := s.panes[id]
+	if !ok {
+		return errors.New("terminal pane not found")
+	}
+	pane.dto.Rows = rows
+	pane.dto.Cols = cols
+	if pane.pty != nil {
+		_ = pane.pty.Resize(int(cols), int(rows))
+	}
+	return s.store.UpsertTerminalPane(pane.dto)
+}
+
+func (s *TerminalService) Close(id string) error {
+	s.mu.Lock()
+	pane, ok := s.panes[id]
+	if !ok {
+		s.mu.Unlock()
+		return errors.New("terminal pane not found")
+	}
+	if pane.cmd != nil && pane.cmd.Process != nil {
+		_ = pane.cmd.Process.Kill()
+	}
+	if pane.pty != nil {
+		_ = pane.pty.Close()
+	}
+	delete(s.panes, id)
+	s.mu.Unlock()
+	_ = s.store.DeleteTerminalPane(id)
+	s.events.Publish("paneOwnershipChanged", map[string]any{"paneId": id, "status": "closed", "timestamp": store.Now()})
+	return nil
+}
+
+type ChatService struct {
+	store  *store.Store
+	events *events.Hub
+}
+
+func (s *ChatService) ListConversations() []domain.Conversation {
+	return s.store.Conversations()
+}
+
+func (s *ChatService) CreateConversation(projectID, title string) (domain.Conversation, error) {
+	now := store.Now()
+	conversation := domain.Conversation{ID: store.ID(), ProjectID: optional(projectID), Title: firstNonEmpty(title, "New conversation"), CreatedAt: now, UpdatedAt: now}
+	return conversation, s.store.UpsertConversation(conversation)
+}
+
+func (s *ChatService) Messages(conversationID string) []domain.ChatMessage {
+	return s.store.Messages(conversationID)
+}
+
+func (s *ChatService) Send(conversationID, content, source string) (map[string]any, error) {
+	if _, ok := s.store.Conversation(conversationID); !ok {
+		return nil, errors.New("conversation not found")
+	}
+	source = firstNonEmpty(source, "web")
+	now := store.Now()
+	turnID := store.ID()
+	user := domain.ChatMessage{
+		ID:             store.ID(),
+		ConversationID: conversationID,
+		Role:           "user",
+		Kind:           "text",
+		Content:        content,
+		CreatedAt:      now,
+		TurnID:         turnID,
+		Source:         source,
+		Status:         "completed",
+	}
+	messages, err := s.store.AddMessages(user)
+	if err != nil {
+		return nil, err
+	}
+	user = messages[0]
+	s.events.Publish("message.stream", map[string]any{"conversationId": conversationID, "message": user, "timestamp": store.Now()})
+	s.events.Publish("turn.requested", map[string]any{"conversationId": conversationID, "turnId": turnID, "message": user, "source": source, "timestamp": store.Now()})
+	return map[string]any{"messages": messages}, nil
+}
+
+func (s *ChatService) AddAgentMessage(conversationID string, message domain.ChatMessage) (domain.ChatMessage, error) {
+	if _, ok := s.store.Conversation(conversationID); !ok {
+		return domain.ChatMessage{}, errors.New("conversation not found")
+	}
+	if strings.TrimSpace(message.Role) == "" {
+		message.Role = "assistant"
+	}
+	if strings.TrimSpace(message.Kind) == "" {
+		message.Kind = "text"
+	}
+	if strings.TrimSpace(message.Source) == "" {
+		message.Source = "agent"
+	}
+	if strings.TrimSpace(message.Status) == "" {
+		message.Status = "streaming"
+	}
+	if message.ID == "" {
+		message.ID = store.ID()
+	}
+	if message.CreatedAt == "" {
+		message.CreatedAt = store.Now()
+	}
+	message.ConversationID = conversationID
+	messages, err := s.store.AddMessages(message)
+	if err != nil {
+		return domain.ChatMessage{}, err
+	}
+	message = messages[0]
+	s.events.Publish("message.stream", map[string]any{"conversationId": conversationID, "message": message, "timestamp": store.Now()})
+	return message, nil
+}
+
+func (s *ChatService) AppendMessageDelta(conversationID, messageID, delta, status string, payload map[string]any) (domain.ChatMessage, error) {
+	message, err := s.store.UpdateMessage(conversationID, messageID, func(message *domain.ChatMessage) error {
+		message.Content += delta
+		if status != "" {
+			message.Status = status
+		}
+		if payload != nil {
+			if message.Payload == nil {
+				message.Payload = map[string]any{}
+			}
+			for key, value := range payload {
+				message.Payload[key] = value
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return domain.ChatMessage{}, err
+	}
+	s.events.Publish("message.delta", map[string]any{"conversationId": conversationID, "messageId": messageID, "delta": delta, "status": message.Status, "message": message, "timestamp": store.Now()})
+	return message, nil
+}
+
+func (s *ChatService) UpdateMessageStatus(conversationID, messageID, status string, payload map[string]any) (domain.ChatMessage, error) {
+	message, err := s.store.UpdateMessage(conversationID, messageID, func(message *domain.ChatMessage) error {
+		if status != "" {
+			message.Status = status
+		}
+		if payload != nil {
+			if message.Payload == nil {
+				message.Payload = map[string]any{}
+			}
+			for key, value := range payload {
+				message.Payload[key] = value
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return domain.ChatMessage{}, err
+	}
+	s.events.Publish("message.status", map[string]any{"conversationId": conversationID, "messageId": messageID, "status": message.Status, "message": message, "timestamp": store.Now()})
+	return message, nil
+}
+
+func (s *ChatService) CompleteTurn(conversationID, turnID, status string) error {
+	if _, ok := s.store.Conversation(conversationID); !ok {
+		return errors.New("conversation not found")
+	}
+	if status == "" {
+		status = "completed"
+	}
+	s.events.Publish("turn.completed", map[string]any{"conversationId": conversationID, "turnId": turnID, "status": status, "timestamp": store.Now()})
+	return nil
+}
+
+type AgentService struct {
+	store  *store.Store
+	events *events.Hub
+}
+
+func (s *AgentService) Sessions(conversationID string) []domain.AgentSession {
+	return s.store.AgentSessions(conversationID)
+}
+
+func (s *AgentService) Bind(conversationID, paneID, agentType string) (domain.AgentSession, error) {
+	if _, ok := s.store.Conversation(conversationID); !ok {
+		return domain.AgentSession{}, errors.New("conversation not found")
+	}
+	if strings.TrimSpace(agentType) == "" {
+		agentType = "fake"
+	}
+	now := store.Now()
+	if existing, ok := s.store.AgentSessionByConversation(conversationID); ok {
+		existing.PaneID = optional(paneID)
+		existing.AgentType = agentType
+		if existing.Status == "" {
+			existing.Status = "idle"
+		}
+		existing.UpdatedAt = now
+		if err := s.store.UpsertAgentSession(existing); err != nil {
+			return domain.AgentSession{}, err
+		}
+		s.publishSession("agent.session.updated", existing)
+		return existing, nil
+	}
+	session := domain.AgentSession{
+		ID:             store.ID(),
+		ConversationID: conversationID,
+		PaneID:         optional(paneID),
+		AgentType:      agentType,
+		Status:         "idle",
+		LockVersion:    0,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if err := s.store.UpsertAgentSession(session); err != nil {
+		return domain.AgentSession{}, err
+	}
+	s.publishSession("agent.session.bound", session)
+	return session, nil
+}
+
+func (s *AgentService) Update(id, paneID, agentType, status string) (domain.AgentSession, error) {
+	session, err := s.store.UpdateAgentSession(id, func(session *domain.AgentSession) error {
+		if paneID != "" {
+			session.PaneID = optional(paneID)
+		}
+		if agentType != "" {
+			session.AgentType = agentType
+		}
+		if status != "" {
+			session.Status = status
+		}
+		session.UpdatedAt = store.Now()
+		return nil
+	})
+	if err != nil {
+		return domain.AgentSession{}, err
+	}
+	s.publishSession("agent.session.updated", session)
+	return session, nil
+}
+
+func (s *AgentService) AcquireLock(id, owner, turnID string, expectedVersion *int64) (domain.AgentSession, error) {
+	if strings.TrimSpace(owner) == "" {
+		return domain.AgentSession{}, errors.New("lock owner is required")
+	}
+	session, err := s.store.UpdateAgentSession(id, func(session *domain.AgentSession) error {
+		if expectedVersion != nil && session.LockVersion != *expectedVersion {
+			return errors.New("lock version mismatch")
+		}
+		if session.LockOwner != nil && *session.LockOwner != owner {
+			return errors.New("agent session is locked")
+		}
+		session.LockOwner = &owner
+		if turnID != "" {
+			session.TurnID = &turnID
+		}
+		session.Status = "running"
+		session.LockVersion++
+		session.UpdatedAt = store.Now()
+		return nil
+	})
+	if err != nil {
+		return domain.AgentSession{}, err
+	}
+	s.publishSession("agent.lock.changed", session)
+	return session, nil
+}
+
+func (s *AgentService) ReleaseLock(id, owner, status string) (domain.AgentSession, error) {
+	session, err := s.store.UpdateAgentSession(id, func(session *domain.AgentSession) error {
+		if owner != "" && session.LockOwner != nil && *session.LockOwner != owner {
+			return errors.New("agent session is locked by another owner")
+		}
+		session.LockOwner = nil
+		session.TurnID = nil
+		if status == "" {
+			status = "idle"
+		}
+		session.Status = status
+		session.LockVersion++
+		session.UpdatedAt = store.Now()
+		return nil
+	})
+	if err != nil {
+		return domain.AgentSession{}, err
+	}
+	s.publishSession("agent.lock.changed", session)
+	return session, nil
+}
+
+func (s *AgentService) Cancel(id, owner string) (domain.AgentSession, error) {
+	session, err := s.store.UpdateAgentSession(id, func(session *domain.AgentSession) error {
+		session.Status = "cancelling"
+		session.LockVersion++
+		session.UpdatedAt = store.Now()
+		return nil
+	})
+	if err != nil {
+		return domain.AgentSession{}, err
+	}
+	s.publishSession("agent.cancel.requested", session)
+	return session, nil
+}
+
+func (s *AgentService) publishSession(event string, session domain.AgentSession) {
+	s.events.Publish(event, map[string]any{"conversationId": session.ConversationID, "session": session, "timestamp": store.Now()})
+}
+
+func projectRoot(st *store.Store, projectID, worktreeID string) (string, error) {
+	if worktreeID != "" {
+		tree, ok := st.Worktree(worktreeID)
+		if !ok {
+			return "", errors.New("worktree not found")
+		}
+		return tree.Path, nil
+	}
+	project, ok := st.Project(projectID)
+	if !ok {
+		return "", errors.New("project not found")
+	}
+	return project.Path, nil
+}
+
+func safeJoin(root, rel string) (string, error) {
+	if filepath.IsAbs(rel) || strings.Contains(rel, "\x00") {
+		return "", errors.New("invalid relative path")
+	}
+	clean := filepath.Clean(rel)
+	if clean == "." {
+		clean = ""
+	}
+	target := filepath.Join(root, clean)
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return "", err
+	}
+	if absTarget != absRoot && !strings.HasPrefix(absTarget, absRoot+string(filepath.Separator)) {
+		return "", errors.New("path escapes project root")
+	}
+	return absTarget, nil
+}
+
+func runShell(ctx context.Context, shell, cwd, command string) (string, error) {
+	args := []string{"-lc", command}
+	if strings.HasSuffix(strings.ToLower(shell), "cmd.exe") {
+		args = []string{"/C", command}
+	}
+	cmd := exec.CommandContext(ctx, shell, args...)
+	cmd.Dir = cwd
+	output, err := cmd.CombinedOutput()
+	return string(output), err
+}
+
+func shellArgs(shell string) []string {
+	if strings.HasSuffix(strings.ToLower(shell), "cmd.exe") {
+		return nil
+	}
+	return []string{"-l"}
+}
+
+func terminalEnv(paneID string) []string {
+	env := os.Environ()
+	path := os.Getenv("PATH")
+	for _, extra := range []string{
+		filepath.Join(os.Getenv("HOME"), ".opencode", "bin"),
+		filepath.Join(os.Getenv("HOME"), ".local", "bin"),
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+	} {
+		if extra != "" && !strings.Contains(path, extra) {
+			path = extra + string(os.PathListSeparator) + path
+		}
+	}
+	wrapperDir, err := ensureTerminalWrappers()
+	if err == nil && wrapperDir != "" {
+		path = wrapperDir + string(os.PathListSeparator) + path
+	}
+	env = upsertEnv(env, "PATH", path)
+	env = upsertEnv(env, "TERM", "xterm-256color")
+	env = upsertEnv(env, "COLORTERM", "truecolor")
+	env = upsertEnv(env, "EVCOD_TERMINAL", "1")
+	if paneID != "" {
+		env = upsertEnv(env, "EVCOD_PANE_ID", paneID)
+	}
+	env = upsertEnv(env, "EVCOD_CORE_URL", firstNonEmpty(os.Getenv("EVCOD_CORE_URL"), "http://127.0.0.1:4865"))
+	if key := os.Getenv("EVCOD_API_KEY"); key != "" {
+		env = upsertEnv(env, "EVCOD_API_KEY", key)
+	}
+	return env
+}
+
+func ensureTerminalWrappers() (string, error) {
+	dir := filepath.Join(os.TempDir(), "evcod-terminal-bin")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	opencode, err := exec.LookPath("opencode")
+	if err != nil {
+		opencode = filepath.Join(os.Getenv("HOME"), ".opencode", "bin", "opencode")
+	}
+	wrapper := fmt.Sprintf("#!/usr/bin/env sh\nexec %q \"$@\"\n", opencode)
+	if err := os.WriteFile(filepath.Join(dir, "openccode"), []byte(wrapper), 0o755); err != nil {
+		return "", err
+	}
+	if err := writeEvcodWarpWrapper(dir); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func writeEvcodWarpWrapper(dir string) error {
+	if existing, err := exec.LookPath("evcod-warp"); err == nil {
+		if runtime.GOOS == "windows" {
+			wrapper := fmt.Sprintf("@echo off\r\n%q %%*\r\n", existing)
+			return os.WriteFile(filepath.Join(dir, "evcod-warp.cmd"), []byte(wrapper), 0o755)
+		}
+		wrapper := fmt.Sprintf("#!/usr/bin/env sh\nexec %q \"$@\"\n", existing)
+		return os.WriteFile(filepath.Join(dir, "evcod-warp"), []byte(wrapper), 0o755)
+	}
+	candidate := findWarpScript()
+	if candidate == "" {
+		return nil
+	}
+	if runtime.GOOS == "windows" {
+		wrapper := fmt.Sprintf("@echo off\r\nnode %q %%*\r\n", candidate)
+		return os.WriteFile(filepath.Join(dir, "evcod-warp.cmd"), []byte(wrapper), 0o755)
+	}
+	wrapper := fmt.Sprintf("#!/usr/bin/env sh\nexec node %q \"$@\"\n", candidate)
+	return os.WriteFile(filepath.Join(dir, "evcod-warp"), []byte(wrapper), 0o755)
+}
+
+// findWarpScript locates evcod_warp/bin/evcod-warp.js by walking up from both the
+// working directory and the executable's directory, so the agent wrapper resolves
+// no matter where the core was launched from.
+func findWarpScript() string {
+	starts := []string{}
+	if cwd, err := os.Getwd(); err == nil {
+		starts = append(starts, cwd)
+	}
+	if exe, err := os.Executable(); err == nil {
+		starts = append(starts, filepath.Dir(exe))
+	}
+	for _, start := range starts {
+		dir := start
+		for i := 0; i < 6; i++ {
+			candidate := filepath.Join(dir, "evcod_warp", "bin", "evcod-warp.js")
+			if _, err := os.Stat(candidate); err == nil {
+				return candidate
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return ""
+}
+
+func upsertEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	for i, item := range env {
+		if strings.HasPrefix(item, prefix) {
+			env[i] = prefix + value
+			return env
+		}
+	}
+	return append(env, prefix+value)
+}
+
+func runGit(cwd string, args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = cwd
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(output), fmt.Errorf("%s", strings.TrimSpace(string(output)))
+	}
+	return string(output), nil
+}
+
+func gitBranch(cwd string) *string {
+	output, err := runGit(cwd, "branch", "--show-current")
+	if err != nil {
+		return nil
+	}
+	value := strings.TrimSpace(output)
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func gitStatusMap(root string) map[string]string {
+	output, err := runGit(root, "status", "--porcelain=v1", "--untracked-files=all")
+	if err != nil {
+		return map[string]string{}
+	}
+	out := map[string]string{}
+	for _, line := range strings.Split(output, "\n") {
+		if len(line) >= 4 {
+			out[line[3:]] = statusLabel(string(line[0]), string(line[1]))
+		}
+	}
+	return out
+}
+
+func parseBranchLine(line string) (string, int, int) {
+	value := strings.TrimPrefix(line, "## ")
+	branch := strings.Split(value, "...")[0]
+	ahead, behind := 0, 0
+	if start := strings.Index(value, "["); start >= 0 {
+		meta := strings.Trim(value[start:], "[]")
+		for _, part := range strings.Split(meta, ",") {
+			part = strings.TrimSpace(part)
+			if strings.HasPrefix(part, "ahead ") {
+				ahead, _ = strconv.Atoi(strings.TrimPrefix(part, "ahead "))
+			}
+			if strings.HasPrefix(part, "behind ") {
+				behind, _ = strconv.Atoi(strings.TrimPrefix(part, "behind "))
+			}
+		}
+	}
+	return branch, ahead, behind
+}
+
+func statusLabel(index, worktree string) string {
+	switch {
+	case index == "?" || worktree == "?":
+		return "untracked"
+	case index == "A" || worktree == "A":
+		return "added"
+	case index == "D" || worktree == "D":
+		return "deleted"
+	case index == "R" || worktree == "R":
+		return "renamed"
+	default:
+		return "modified"
+	}
+}
+
+func optional(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func slash(path string) string {
+	return filepath.ToSlash(path)
+}
+
+func relativePath(root, path string) string {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return filepath.Base(path)
+	}
+	return rel
+}
+
+func displayName(path string) string {
+	if path == "" || path == string(filepath.Separator) {
+		return path
+	}
+	return filepath.Base(path)
+}
+
+func retryFileOperation(operation func() error) error {
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		err = operation()
+		if err == nil {
+			return nil
+		}
+		if !isTransientFileError(err) {
+			return err
+		}
+		time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+	}
+	return err
+}
+
+func isTransientFileError(err error) bool {
+	if err == nil || runtime.GOOS != "windows" {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "being used by another process") ||
+		strings.Contains(message, "access is denied") ||
+		strings.Contains(message, "sharing violation")
+}
+
+type parsedGitWorktree struct {
+	path   string
+	branch string
+}
+
+func parseGitWorktreeList(output string) []parsedGitWorktree {
+	items := []parsedGitWorktree{}
+	current := parsedGitWorktree{}
+	flush := func() {
+		if current.path != "" {
+			items = append(items, current)
+			current = parsedGitWorktree{}
+		}
+	}
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, "worktree ") {
+			flush()
+			current.path = strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+			continue
+		}
+		if strings.HasPrefix(line, "branch ") {
+			ref := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
+			current.branch = strings.TrimPrefix(ref, "refs/heads/")
+		}
+	}
+	flush()
+	return items
+}
+
+func samePath(a, b string) bool {
+	left, err := filepath.Abs(a)
+	if err == nil {
+		a = left
+	}
+	right, err := filepath.Abs(b)
+	if err == nil {
+		b = right
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
