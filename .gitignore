@@ -1,0 +1,53 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+target/
+*.tsbuildinfo
+
+# Temporary files & logs
+.tmp/
+*.log
+*.err.log
+*.out.log
+
+# Environment
+.env
+.env.*
+
+# IDE & OS
+.vscode/settings.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# SQLite
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Vite generated config artifacts
+evcod/webui/vite.config.js
+evcod/webui/vite.config.d.ts
+
+# Reference projects (not part of source)
+参考项目/
+
+# Test runtime state (generated during test runs)
+evcod/.tmp/*-state.json
+evcod/.tmp/*-key.txt
+
+# Binary / compiled artifacts in evcod_warp
+evcod_warp/bin/*.exe
+
+# opencode source (vendored third-party)
+evcod/.tmp/opencode-src/
+evcod/.tmp/evcod-core*
+evcod/.tmp/evcod-core-*
+
+# Local command logs
+*-local-command-*.txt
+
+# Diff files (generated locally)
+*.diff

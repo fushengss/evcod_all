@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node --check src/native-agent.js)",
+      "Bash(npm test *)"
+    ]
+  }
+}
