@@ -43,6 +43,21 @@ function flattenClaudeContent(blocks) {
   return out;
 }
 
+function parseMaybeJson(value) {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+function stringifyContent(value) {
+  if (value == null) return '';
+  if (typeof value === 'string') return value;
+  return JSON.stringify(value);
+}
+
 // Parse one line from a Claude Code session transcript (~/.claude/projects/<cwd>/<id>.jsonl).
 // Transcript lines are complete (not token-streamed): assistant lines carry content
 // blocks; tool results arrive as user-role lines with tool_result blocks; plain
@@ -59,7 +74,167 @@ export function normalizeClaudeTranscriptLine(line) {
     return flattenClaudeContent(content).filter((message) => message.kind === 'tool_result');
   }
   if (line.type === 'result') {
-    return [{ kind: 'usage', status: 'completed', payload: line.usage ?? line }];
+    return [{ kind: 'usage', status: 'completed', payload: line.usage ?? line, finalizesTurn: true, key: `claude:result:${line.uuid ?? line.sessionId ?? line.timestamp ?? ''}` }];
+  }
+  return [];
+}
+
+// Parse one JSONL record from a Codex CLI rollout transcript
+// (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl).
+export function normalizeCodexTranscriptLine(line) {
+  if (!line || typeof line !== 'object') return [];
+  const payload = line.payload ?? {};
+  const type = payload.type;
+  if (line.type === 'response_item') {
+    if (type === 'message') {
+      if (payload.role === 'user') return [];
+      const text = Array.isArray(payload.content)
+        ? payload.content.map((part) => part.text ?? part.content ?? '').filter(Boolean).join('\n')
+        : stringifyContent(payload.content);
+      return text
+        ? [{ kind: 'text', content: text, status: 'completed', payload, key: `codex:message:${line.timestamp ?? text.slice(0, 40)}` }]
+        : [];
+    }
+    if (type === 'reasoning') {
+      const summary = Array.isArray(payload.summary)
+        ? payload.summary.map((part) => part.text ?? part.summary ?? '').filter(Boolean).join('\n')
+        : stringifyContent(payload.summary);
+      return summary
+        ? [{ kind: 'reasoning', content: summary, status: 'completed', payload, key: `codex:reasoning:${line.timestamp ?? summary.slice(0, 40)}` }]
+        : [];
+    }
+    if (type === 'function_call' || type === 'custom_tool_call' || type === 'tool_search_call') {
+      const input = parseMaybeJson(payload.arguments ?? payload.input ?? {});
+      return [
+        {
+          kind: 'tool_call',
+          content: payload.name ?? type,
+          status: payload.status === 'completed' ? 'completed' : 'running',
+          payload: { ...payload, toolCallId: payload.call_id, toolName: payload.name ?? type, input },
+          key: `codex:tool_call:${payload.call_id ?? line.timestamp ?? payload.name ?? ''}`,
+        },
+      ];
+    }
+    if (type === 'function_call_output' || type === 'custom_tool_call_output' || type === 'tool_search_output') {
+      return [
+        {
+          kind: 'tool_result',
+          content: stringifyContent(payload.output ?? payload.tools ?? payload.execution ?? ''),
+          status: payload.status === 'failed' || payload.status === 'error' ? 'failed' : 'completed',
+          payload: { ...payload, toolCallId: payload.call_id },
+          key: `codex:tool_result:${payload.call_id ?? line.timestamp ?? ''}`,
+        },
+      ];
+    }
+  }
+  if (line.type === 'event_msg' && type === 'token_count') {
+    const usage = payload.info?.last_token_usage ?? payload.info?.total_token_usage ?? payload.info ?? payload;
+    return [{ kind: 'usage', status: 'completed', payload: usage, key: `codex:usage:${line.timestamp ?? JSON.stringify(usage).slice(0, 80)}` }];
+  }
+  if (line.type === 'event_msg' && type === 'task_complete') {
+    return [{ kind: 'usage', status: 'completed', payload, finalizesTurn: true, key: `codex:task_complete:${payload.turn_id ?? line.timestamp ?? ''}` }];
+  }
+  if (line.type === 'event_msg' && type === 'error') {
+    return [{ kind: 'error', content: String(payload.message ?? 'codex error'), status: 'failed', payload, finalizesTurn: true }];
+  }
+  return [];
+}
+
+// Parse one JSONL record from Qwen Code transcripts
+// (~/.qwen/projects/<encoded-cwd>/chats/<sessionId>.jsonl).
+export function normalizeQwenTranscriptLine(line) {
+  if (!line || typeof line !== 'object') return [];
+  const message = line.message ?? {};
+  const parts = Array.isArray(message.parts) ? message.parts : [];
+  const out = [];
+  if (line.type === 'assistant' || message.role === 'model') {
+    for (const part of parts) {
+      if (part.text) {
+        out.push({ kind: 'text', content: String(part.text), status: 'completed', payload: line, key: `qwen:text:${line.uuid ?? line.timestamp ?? part.text.slice(0, 40)}` });
+      }
+      if (part.functionCall) {
+        const call = part.functionCall;
+        out.push({
+          kind: 'tool_call',
+          content: call.name ?? 'tool',
+          status: 'running',
+          payload: { toolCallId: call.id, toolName: call.name, input: call.args, raw: call },
+          key: `qwen:tool_call:${call.id ?? line.uuid ?? line.timestamp ?? call.name ?? ''}`,
+        });
+      }
+    }
+    if (line.usageMetadata && out.some((item) => item.kind === 'text')) {
+      out.push({ kind: 'usage', status: 'completed', payload: line.usageMetadata, finalizesTurn: true, key: `qwen:usage:${line.uuid ?? line.timestamp ?? ''}` });
+    }
+    return out;
+  }
+  if (line.type === 'tool_result') {
+    for (const part of parts) {
+      const response = part.functionResponse;
+      if (!response) continue;
+      out.push({
+        kind: 'tool_result',
+        content: stringifyContent(response.response?.output ?? response.response ?? ''),
+        status: 'completed',
+        payload: { toolCallId: response.id, toolName: response.name, output: response.response, raw: response },
+        key: `qwen:tool_result:${response.id ?? line.uuid ?? line.timestamp ?? ''}`,
+      });
+    }
+    return out;
+  }
+  return [];
+}
+
+// Parse one message object from Gemini CLI chat files
+// (~/.gemini/tmp/<projectSlug>/chats/session-*.json).
+export function normalizeGeminiTranscriptMessage(message) {
+  if (!message || typeof message !== 'object') return [];
+  if (message.type === 'user') return [];
+  const out = [];
+  if (message.type === 'error') {
+    return [{ kind: 'error', content: String(message.content ?? message.message ?? 'gemini error'), status: 'failed', payload: message, finalizesTurn: true }];
+  }
+  if (message.type === 'gemini' || message.role === 'model' || message.role === 'assistant') {
+    if (Array.isArray(message.thoughts)) {
+      for (const thought of message.thoughts) {
+        const content = [thought.subject, thought.description].filter(Boolean).join('\n');
+        if (content) {
+          out.push({ kind: 'reasoning', content, status: 'completed', payload: thought, key: `gemini:thought:${message.id ?? message.timestamp ?? ''}:${out.length}` });
+        }
+      }
+    }
+    const content = message.content;
+    if (Array.isArray(content)) {
+      for (const part of content) {
+        if (part.text) out.push({ kind: 'text', content: String(part.text), status: 'completed', payload: part, key: `gemini:text:${message.id ?? message.timestamp ?? ''}:${out.length}` });
+        if (part.functionCall) {
+          const call = part.functionCall;
+          out.push({
+            kind: 'tool_call',
+            content: call.name ?? 'tool',
+            status: 'running',
+            payload: { toolCallId: call.id ?? call.name, toolName: call.name, input: call.args, raw: call },
+            key: `gemini:tool_call:${call.id ?? call.name ?? message.id ?? ''}`,
+          });
+        }
+        if (part.functionResponse) {
+          const response = part.functionResponse;
+          out.push({
+            kind: 'tool_result',
+            content: stringifyContent(response.response?.output ?? response.response ?? ''),
+            status: 'completed',
+            payload: { toolCallId: response.id ?? response.name, toolName: response.name, output: response.response, raw: response },
+            key: `gemini:tool_result:${response.id ?? response.name ?? message.id ?? ''}`,
+          });
+        }
+      }
+    } else if (content) {
+      out.push({ kind: 'text', content: String(content), status: 'completed', payload: message, key: `gemini:text:${message.id ?? message.timestamp ?? String(content).slice(0, 40)}` });
+    }
+    if (message.tokens) {
+      out.push({ kind: 'usage', status: 'completed', payload: message.tokens, finalizesTurn: true, key: `gemini:usage:${message.id ?? message.timestamp ?? ''}` });
+    }
+    return out;
   }
   return [];
 }

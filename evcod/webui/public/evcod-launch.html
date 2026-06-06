@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Opening evcod</title>
+<p>Opening evcod WebUI...</p>
+<script>
+  const params = new URLSearchParams(location.search);
+  const endpoint = params.get('endpoint') || 'http://127.0.0.1:4865';
+  const apiKey = params.get('apiKey') || '';
+
+  localStorage.setItem(
+    'evcod-webui',
+    JSON.stringify({
+      state: {
+        connections: [{ id: 'local', alias: 'Local core', endpoint, apiKey }],
+        activeCoreId: 'local',
+      },
+      version: 0,
+    }),
+  );
+
+  location.replace('/');
+</script>

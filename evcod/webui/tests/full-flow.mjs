@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -56,14 +56,9 @@ try {
   await page.getByRole('button', { name: 'Browse', exact: true }).click();
   const picker = page.locator('.directory-picker');
   await picker.waitFor();
+  await page.waitForFunction(() => !document.querySelector('.directory-picker .spin'));
   const pickerInput = picker.locator('input');
-  await pickerInput.evaluate((input, root) => {
-    const element = input;
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-    setter?.call(element, root);
-    element.dispatchEvent(new Event('input', { bubbles: true }));
-    element.dispatchEvent(new Event('change', { bubbles: true }));
-  }, projectRoot);
+  await pickerInput.fill(projectRoot);
   await expect(pickerInput).toHaveValue(projectRoot);
   await picker.getByRole('button', { name: /Open/i }).click();
   await expect(pickerInput).toHaveValue(projectRoot);
@@ -169,4 +164,5 @@ try {
     }).catch(() => {});
   }
   await browser?.close().catch(() => {});
+  await rm(projectRoot, { recursive: true, force: true }).catch(() => {});
 }

@@ -2,7 +2,7 @@
 // (git log/branches/checkout/branch/stash, robust file read for text/image/binary,
 // nested relative file listing, search, the worktree-refresh deadlock fix, and the
 // Files tree + Git History panels in the browser).
-import { mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
@@ -143,3 +143,4 @@ try {
 }
 
 console.log('feature flow ok');
+await rm(root, { recursive: true, force: true }).catch(() => {});

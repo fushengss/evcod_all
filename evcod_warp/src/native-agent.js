@@ -1,82 +1,112 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, watch } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { basename, extname, join, normalize, resolve } from 'node:path';
 import { homedir, platform } from 'node:os';
-import { normalizeClaudeTranscriptLine } from './normalizer.js';
+import {
+  normalizeClaudeTranscriptLine,
+  normalizeCodexTranscriptLine,
+  normalizeGeminiTranscriptMessage,
+  normalizeQwenTranscriptLine,
+} from './normalizer.js';
+
+const DISCOVERY_POLL_MS = 800;
+const MIRROR_POLL_MS = 1200;
 
 // Generic wrapper for agents that run native interactive CLIs (claude, codex,
-// gemini, qwen). Spawns the agent's own TUI in the pane terminal (stdio inherit)
-// and mirrors its conversation by tailing its session transcript. Chat prompts are
-// injected by typing into the pane PTY via core.inputPane().
-//
-// This preserves the agent's real interface — opencode got its own controller
-// because it's a server/client app with a documented session API; these agents
-// are pure CLIs whose only durable state is their transcript file.
-
+// gemini, qwen). The agent's own TUI owns the pane terminal; this controller
+// mirrors durable transcript records into evcod chat and forwards web prompts
+// by typing into the same pane PTY.
 export class NativeAgentController {
-  constructor({ core, conversationId, paneId, agentType, projectPath }) {
+  constructor({ core, conversationId, paneId, agentType, projectPath, projectId, homeDir = homedir(), env = process.env, spawnImpl = spawn }) {
     this.core = core;
     this.conversationId = conversationId;
     this.paneId = paneId;
     this.agentType = agentType;
     this.projectPath = projectPath;
+    this.projectId = projectId;
+    this.homeDir = homeDir;
+    this.env = env;
+    this.spawnImpl = spawnImpl;
     this.scheduledTurns = new Set();
-    this.emitted = new Map(); // partKey → true (dedup within this controller lifetime)
-    this.lastKnownSize = 0; // transcript file size cursor for tail-like reading
+    this.emitted = new Map();
+    this.lastKnownSize = 0;
+    this.lastMessageCount = 0;
+    this.partialLine = '';
+    this.activeTurnId = undefined;
+    this.activeOwner = undefined;
+    this.session = undefined;
+    this.proc = undefined;
+    this.stopped = false;
   }
 
-  // Spawn the agent's native CLI in the pane terminal. The agent takes over stdio
-  // and shows its real TUI; this controller forks off into background mirroring.
   async start() {
-    const agentConfig = getAgentConfig(this.agentType, this.projectPath);
+    const agentConfig = getAgentConfig(this.agentType, this.projectPath, { homeDir: this.homeDir, env: this.env });
     if (!agentConfig) throw new Error(`Unknown agent type: ${this.agentType}`);
 
-    this.transcriptDir = agentConfig.transcriptDir;
-    this.parseTranscriptLine = agentConfig.parseTranscriptLine || normalizeClaudeTranscriptLine;
-
-    // Snapshot existing files before spawning, so we can detect the new session file.
-    const beforeSpawn = new Set();
-    if (existsSync(this.transcriptDir)) {
-      require('node:fs')
-        .readdirSync(this.transcriptDir)
-        .filter((f) => f.endsWith('.jsonl'))
-        .forEach((f) => beforeSpawn.add(f));
+    this.agentConfig = agentConfig;
+    this.parseTranscriptLine = agentConfig.parseTranscriptLine;
+    this.parseTranscriptMessage = agentConfig.parseTranscriptMessage;
+    for (const dir of agentConfig.ensureDirs) {
+      mkdirSync(dir, { recursive: true });
     }
 
-    // Spawn the agent with stdio:'inherit' so its TUI renders in the pane.
-    const proc = spawn(agentConfig.command, agentConfig.args, {
+    if (!this.conversationId) {
+      const conversation = await this.core.createConversation(this.projectId, `${this.agentType} session`);
+      this.conversationId = conversation.id;
+    }
+    this.session = await this.core.bindSession({
+      conversationId: this.conversationId,
+      paneId: this.paneId,
+      agentType: this.agentType,
+    });
+
+    const beforeSpawn = snapshotTranscriptFiles(agentConfig);
+    this.discoveryBaseline = beforeSpawn;
+    this.proc = this.spawnImpl(agentConfig.command, agentConfig.args, {
       cwd: this.projectPath,
       stdio: 'inherit',
-      env: { ...process.env, ...agentConfig.env },
+      env: { ...this.env, ...agentConfig.env },
       shell: platform() === 'win32',
     });
 
-    proc.on('error', (err) => console.error(`[native-agent] ${this.agentType} spawn error:`, err));
-    proc.on('exit', (code) => console.error(`[native-agent] ${this.agentType} exited with code ${code}`));
+    this.proc?.on?.('error', (err) => console.error(`[native-agent] ${this.agentType} spawn error:`, err));
+    this.proc?.on?.('exit', (code) => {
+      this.stopped = true;
+      console.error(`[native-agent] ${this.agentType} exited with code ${code}`);
+    });
 
-    // Poll the transcript dir to discover the session file the CLI just created.
-    // Claude creates <uuid>.jsonl within ~1-2s of startup.
-    this.transcriptPath = await this.#discoverTranscript(beforeSpawn, 15);
-    if (!this.transcriptPath) {
+    const transcript = await this.#discoverTranscript(beforeSpawn, 15);
+    if (!transcript) {
       console.error(`[native-agent] ${this.agentType} transcript not found after 15s`);
-      this.transcriptPath = join(this.transcriptDir, 'fallback.jsonl'); // avoid crash, but won't mirror
+      this.transcriptPath = undefined;
+      return { agentType: this.agentType, transcriptPath: undefined };
     }
 
+    this.transcriptPath = transcript.path;
+    this.lastKnownSize = transcript.offsetBytes ?? 0;
+    this.lastMessageCount = transcript.offsetMessages ?? 0;
     return { agentType: this.agentType, transcriptPath: this.transcriptPath };
   }
 
-  // Poll the transcript directory for a new .jsonl file that appeared after spawn.
   async #discoverTranscript(beforeSpawn, maxWaitSec) {
     const deadline = Date.now() + maxWaitSec * 1000;
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 800));
-      if (!existsSync(this.transcriptDir)) continue;
-      const files = require('node:fs')
-        .readdirSync(this.transcriptDir)
-        .filter((f) => f.endsWith('.jsonl') && !beforeSpawn.has(f))
-        .map((f) => ({ name: f, mtime: statSync(join(this.transcriptDir, f)).mtimeMs }))
-        .sort((a, b) => b.mtime - a.mtime);
-      if (files[0]) return join(this.transcriptDir, files[0].name);
+      await delay(DISCOVERY_POLL_MS);
+      const current = snapshotTranscriptFiles(this.agentConfig);
+      const changed = [];
+      for (const file of current.values()) {
+        const previous = beforeSpawn.get(file.path);
+        if (!previous) {
+          changed.push({ ...file, offsetBytes: 0, offsetMessages: 0 });
+          continue;
+        }
+        if (file.size > previous.size || file.mtimeMs > previous.mtimeMs) {
+          changed.push({ ...file, offsetBytes: previous.size, offsetMessages: previous.messageCount ?? 0 });
+        }
+      }
+      changed.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      if (changed[0]) return changed[0];
+      if (this.stopped) return null;
     }
     return null;
   }
@@ -92,139 +122,226 @@ export class NativeAgentController {
       if (message.role === 'user') pending = message;
       else if (message.role === 'assistant') pending = undefined;
     }
-    if (pending) {
-      const turnId = String(pending.turnId ?? pending.id ?? '');
-      if (turnId && !this.scheduledTurns.has(turnId)) {
-        this.scheduledTurns.add(turnId);
-        await this.promptFromChat(String(pending.content ?? ''), turnId, pending.source ?? 'web');
-      }
-    }
+    if (!pending || pending.source === 'agent') return;
+    const turnId = String(pending.turnId ?? pending.id ?? '');
+    if (turnId) await this.enqueuePrompt(String(pending.content ?? ''), turnId, pending.source ?? 'web');
   }
 
   async #handleEvent(event) {
-    if (event.conversationId !== this.conversationId) return;
-    if (event.type === 'turn.requested') {
-      const turnId = String(event.turnId ?? '');
-      if (turnId && !this.scheduledTurns.has(turnId)) {
-        this.scheduledTurns.add(turnId);
-        await this.promptFromChat(event.prompt ?? '', turnId, event.source ?? 'web');
-      }
+    if (!event || event.type !== 'event') return;
+    if (event.payload?.conversationId !== this.conversationId) return;
+    if (event.event === 'turn.requested') {
+      const message = event.payload.message;
+      if (message?.source === 'agent') return;
+      const turnId = String(event.payload.turnId ?? message?.turnId ?? '');
+      await this.enqueuePrompt(String(message?.content ?? ''), turnId, String(event.payload.source ?? message?.source ?? 'web'));
+    } else if (event.event === 'agent.cancel.requested') {
+      await this.#completeActiveTurn('failed').catch(() => undefined);
     }
   }
 
-  // Inject a chat prompt into the pane by typing it into the native agent's stdin.
-  // For Claude: type the prompt + Enter. For others: TBD per agent (some may need
-  // a command prefix or special key sequence to enter chat mode).
+  async enqueuePrompt(prompt, turnId, source) {
+    if (!turnId || this.scheduledTurns.has(turnId)) return;
+    this.scheduledTurns.add(turnId);
+    await this.promptFromChat(prompt, turnId, source);
+  }
+
   async promptFromChat(prompt, turnId, source) {
-    if (!prompt.trim()) return;
-    // Type the prompt followed by Enter. The agent CLI echoes it and processes it.
-    await this.core.inputPane(this.paneId, `${prompt}\n`);
-    // The agent writes to its transcript; runMirror picks it up and syncs to chat.
-  }
-
-  // Mirror the agent's transcript into the evcod conversation. Tail the file and
-  // parse new lines, emitting them as assistant messages. Runs continuously until
-  // the wrapper exits or the pane is closed.
-  async runMirror() {
-    while (true) {
-      await new Promise((r) => setTimeout(r, 1200));
-      if (!existsSync(this.transcriptPath)) continue;
-      await this.#syncTranscript();
+    if (!prompt.trim() || !this.paneId) return;
+    const owner = source === 'terminal' ? 'terminal' : 'web';
+    try {
+      this.activeTurnId = turnId || undefined;
+      this.activeOwner = owner;
+      if (this.session) this.session = await this.core.acquireLock(this.session.id, owner, turnId);
+      await this.core.inputPane(this.paneId, `${prompt}\n`);
+    } catch (error) {
+      await this.#emitMessage({
+        kind: 'error',
+        content: error instanceof Error ? error.message : String(error),
+        status: 'failed',
+      });
+      await this.#completeActiveTurn('failed');
     }
   }
 
-  async #syncTranscript() {
+  async runMirror() {
+    while (!this.stopped) {
+      await delay(MIRROR_POLL_MS);
+      await this.syncOnce();
+    }
+  }
+
+  async syncOnce() {
+    if (!this.transcriptPath || !existsSync(this.transcriptPath)) {
+      await this.#rediscoverTranscript();
+      return;
+    }
+    if (this.agentConfig.transcriptFormat === 'json') {
+      await this.#syncJsonTranscript();
+    } else {
+      await this.#syncJsonlTranscript();
+    }
+  }
+
+  async #rediscoverTranscript() {
+    if (!this.agentConfig || this.stopped) return;
+    const transcript = await this.#discoverTranscript(this.discoveryBaseline ?? new Map(), 1);
+    if (!transcript) return;
+    this.transcriptPath = transcript.path;
+    this.lastKnownSize = transcript.offsetBytes ?? 0;
+    this.lastMessageCount = transcript.offsetMessages ?? 0;
+  }
+
+  async #syncJsonlTranscript() {
     try {
       const stat = statSync(this.transcriptPath);
-      if (stat.size <= this.lastKnownSize) return; // no new data
+      if (stat.size < this.lastKnownSize) {
+        this.lastKnownSize = 0;
+        this.partialLine = '';
+      }
+      if (stat.size === this.lastKnownSize) return;
 
       const fullText = readFileSync(this.transcriptPath, 'utf8');
-      const lines = fullText.slice(this.lastKnownSize).split('\n').filter(Boolean);
+      const chunk = this.partialLine + fullText.slice(this.lastKnownSize);
       this.lastKnownSize = stat.size;
 
+      const lines = chunk.split(/\r?\n/);
+      this.partialLine = chunk.endsWith('\n') || chunk.endsWith('\r') ? '' : (lines.pop() ?? '');
       for (const raw of lines) {
+        if (!raw.trim()) continue;
         let parsed;
         try {
           parsed = JSON.parse(raw);
         } catch {
           continue;
         }
-        const messages = this.parseTranscriptLine(parsed);
-        for (const message of messages) {
-          // Dedup by a simple content hash (kind + first 60 chars of content/name)
-          const partKey = `${message.kind}:${String(message.content ?? message.name ?? '').slice(0, 60)}`;
-          if (this.emitted.has(partKey)) continue;
-          this.emitted.set(partKey, true);
-          await this.#emitMessage(message);
-        }
+        await this.#emitParsedMessages(this.parseTranscriptLine(parsed));
       }
-    } catch (err) {
-      // Transcript file may be locked by the agent or mid-write — retry next tick.
+    } catch {
+      // The agent may be writing the file; retry on the next poll.
+    }
+  }
+
+  async #syncJsonTranscript() {
+    try {
+      const parsed = JSON.parse(readFileSync(this.transcriptPath, 'utf8'));
+      const records = Array.isArray(parsed) ? parsed : parsed.messages;
+      if (!Array.isArray(records)) return;
+      if (records.length < this.lastMessageCount) this.lastMessageCount = 0;
+      const next = records.slice(this.lastMessageCount);
+      this.lastMessageCount = records.length;
+      for (const record of next) {
+        await this.#emitParsedMessages(this.parseTranscriptMessage(record));
+      }
+    } catch {
+      // The JSON document may be mid-write; retry on the next poll.
+    }
+  }
+
+  async #emitParsedMessages(messages) {
+    for (const message of messages ?? []) {
+      const partKey = messageKey(message);
+      if (this.emitted.has(partKey)) continue;
+      this.emitted.set(partKey, true);
+      await this.#emitMessage(message);
+      if (message.finalizesTurn) await this.#completeActiveTurn('completed');
     }
   }
 
   async #emitMessage(message) {
-    await this.core.sendDelta(this.conversationId, {
-      role: 'assistant',
-      ...message,
+    const { finalizesTurn, key, ...rest } = message;
+    await this.core.createAgentMessage(this.conversationId, {
+      role: rest.role ?? 'assistant',
+      kind: rest.kind ?? 'text',
+      content: rest.content ?? '',
+      turnId: this.activeTurnId,
+      status: rest.status ?? 'completed',
+      source: 'agent',
+      payload: rest.payload,
     });
+  }
+
+  async #completeActiveTurn(status) {
+    if (!this.activeTurnId) return;
+    const turnId = this.activeTurnId;
+    const owner = this.activeOwner ?? 'web';
+    this.activeTurnId = undefined;
+    this.activeOwner = undefined;
+    await this.core.completeTurn(this.conversationId, turnId, status).catch(() => undefined);
+    if (this.session) {
+      this.session = await this.core.releaseLock(this.session.id, owner, status === 'completed' ? 'idle' : 'error').catch(() => this.session);
+    }
+  }
+
+  async stop() {
+    this.stopped = true;
+    await this.#completeActiveTurn('failed').catch(() => undefined);
+    if (this.proc && !this.proc.killed) this.proc.kill?.();
+    this.core.close?.();
   }
 }
 
-// Agent-specific config: command, args, transcript directory, parser.
-function getAgentConfig(agentType, projectPath) {
-  const home = homedir();
+export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), env = process.env } = {}) {
   const encodedPath = encodeProjectPath(projectPath);
 
   switch (agentType) {
     case 'claude': {
-      // Claude Code transcripts: ~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl
-      const transcriptDir = join(home, '.claude', 'projects', encodedPath);
-      mkdirSync(transcriptDir, { recursive: true });
+      const transcriptDir = join(homeDir, '.claude', 'projects', encodedPath);
       return {
-        command: 'claude',
+        command: env.EVCOD_CLAUDE_BIN ?? env.CLAUDE_BIN ?? 'claude',
         args: ['--dangerously-skip-permissions', '--add-dir', projectPath],
-        transcriptDir,
+        ensureDirs: [transcriptDir],
+        searchRoots: [{ dir: transcriptDir, recursive: false }],
+        extensions: ['.jsonl'],
+        transcriptFormat: 'jsonl',
         parseTranscriptLine: normalizeClaudeTranscriptLine,
         env: {},
       };
     }
 
     case 'codex': {
-      // Codex: ~/.codex/sessions/<date>/rollout-<n>.json (dated rollout files)
-      const transcriptDir = join(home, '.codex', 'sessions');
-      mkdirSync(transcriptDir, { recursive: true });
+      const transcriptDir = join(homeDir, '.codex', 'sessions');
       return {
-        command: 'codex',
+        command: env.EVCOD_CODEX_BIN ?? env.CODEX_BIN ?? 'codex',
         args: [],
-        transcriptDir,
-        parseTranscriptLine: (line) => [], // TODO: codex transcript parser
+        ensureDirs: [transcriptDir],
+        searchRoots: [{ dir: transcriptDir, recursive: true }],
+        extensions: ['.jsonl'],
+        transcriptFormat: 'jsonl',
+        parseTranscriptLine: normalizeCodexTranscriptLine,
         env: {},
       };
     }
 
     case 'gemini': {
-      // Gemini: ~/.gemini/sessions/<encoded-cwd>/<sessionId>.jsonl (assumed)
-      const transcriptDir = join(home, '.gemini', 'sessions', encodedPath);
-      mkdirSync(transcriptDir, { recursive: true });
+      const geminiRoot = join(homeDir, '.gemini');
+      const slug = geminiProjectSlug(projectPath, homeDir);
+      const projectChatDir = join(geminiRoot, 'tmp', slug, 'chats');
       return {
-        command: 'gemini',
+        command: env.EVCOD_GEMINI_BIN ?? env.GEMINI_BIN ?? 'gemini',
         args: [],
-        transcriptDir,
-        parseTranscriptLine: (line) => [], // TODO: gemini transcript parser
+        ensureDirs: [projectChatDir],
+        searchRoots: [
+          { dir: projectChatDir, recursive: false },
+          { dir: join(geminiRoot, 'tmp'), recursive: true },
+        ],
+        extensions: ['.json'],
+        transcriptFormat: 'json',
+        parseTranscriptMessage: normalizeGeminiTranscriptMessage,
         env: {},
       };
     }
 
     case 'qwen': {
-      // Qwen: ~/.qwen/projects/<encoded-cwd>/<sessionId>.jsonl (mirrors claude structure)
-      const transcriptDir = join(home, '.qwen', 'projects', encodedPath);
-      mkdirSync(transcriptDir, { recursive: true });
+      const transcriptDir = join(homeDir, '.qwen', 'projects', encodedPath, 'chats');
       return {
-        command: 'qwen',
+        command: env.EVCOD_QWEN_BIN ?? env.QWEN_BIN ?? 'qwen',
         args: [],
-        transcriptDir,
-        parseTranscriptLine: (line) => [], // TODO: qwen transcript parser
+        ensureDirs: [transcriptDir],
+        searchRoots: [{ dir: transcriptDir, recursive: false }],
+        extensions: ['.jsonl'],
+        transcriptFormat: 'jsonl',
+        parseTranscriptLine: normalizeQwenTranscriptLine,
         env: {},
       };
     }
@@ -234,9 +351,86 @@ function getAgentConfig(agentType, projectPath) {
   }
 }
 
-// Encode project path for agent transcript dirs the way Claude Code does:
-// every non-alphanumeric character (drive colon, slashes, dots, underscores)
-// becomes a single dash. e.g. C:\foo_bar\.tmp\x → C--foo-bar--tmp-x
-function encodeProjectPath(path) {
+export function encodeProjectPath(path) {
   return resolve(path).replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+function snapshotTranscriptFiles(config) {
+  const files = new Map();
+  for (const root of config.searchRoots) {
+    for (const file of listFiles(root.dir, root.recursive, config.extensions)) {
+      try {
+        const stat = statSync(file);
+        files.set(file, {
+          path: file,
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          messageCount: config.transcriptFormat === 'json' ? jsonMessageCount(file) : undefined,
+        });
+      } catch {
+        // Ignore files that disappear between readdir and stat.
+      }
+    }
+  }
+  return files;
+}
+
+function listFiles(dir, recursive, extensions) {
+  if (!existsSync(dir)) return [];
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (recursive) out.push(...listFiles(path, true, extensions));
+      continue;
+    }
+    if (entry.isFile() && extensions.includes(extname(entry.name))) out.push(path);
+  }
+  return out;
+}
+
+function jsonMessageCount(file) {
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    const records = Array.isArray(parsed) ? parsed : parsed.messages;
+    return Array.isArray(records) ? records.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function geminiProjectSlug(projectPath, homeDir) {
+  const projectsPath = join(homeDir, '.gemini', 'projects.json');
+  const normalizedProjectPath = normalizeProjectPath(projectPath);
+  if (existsSync(projectsPath)) {
+    try {
+      const projects = JSON.parse(readFileSync(projectsPath, 'utf8')).projects ?? {};
+      for (const [path, slug] of Object.entries(projects)) {
+        if (normalizeProjectPath(path) === normalizedProjectPath && typeof slug === 'string' && slug) return slug;
+      }
+    } catch {
+      // Fall through to deterministic slug fallback.
+    }
+  }
+  return slugify(basename(resolve(projectPath))) || 'project';
+}
+
+function normalizeProjectPath(path) {
+  return normalize(resolve(path)).replace(/\\/g, '/').toLowerCase();
+}
+
+function slugify(value) {
+  return String(value).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+function messageKey(message) {
+  if (message.key) return message.key;
+  const payload = message.payload ?? {};
+  const toolCallId = payload.toolCallId ?? payload.call_id ?? payload.id;
+  if (toolCallId) return `${message.kind}:${toolCallId}`;
+  return `${message.kind ?? 'text'}:${JSON.stringify([message.content ?? '', payload]).slice(0, 500)}`;
+}
+
+function delay(ms) {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
 }

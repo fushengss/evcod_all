@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, expect } from '@playwright/test';
@@ -43,6 +43,11 @@ async function waitForPaneText(paneId, expected) {
     await new Promise((resolveWait) => setTimeout(resolveWait, 250));
   }
   throw new Error(`Timed out waiting for terminal text: ${expected}`);
+}
+
+function shellQuote(value) {
+  if (/^[A-Za-z0-9_./:=@-]+$/.test(value)) return value;
+  return `"${value.replace(/(["`$\\])/g, '\\$1')}"`;
 }
 
 let browser;
@@ -107,8 +112,32 @@ try {
   await page.locator('.term-tab-main').nth(0).click();
   await page.locator('.title-actions').getByRole('button', { name: /^Chat$/ }).click();
   await expect(page.getByText('No messages')).toBeVisible();
-  await page.getByRole('button', { name: /Start/i }).click();
+  const fakeConversation = await api('/api/conversations', {
+    method: 'POST',
+    body: JSON.stringify({ projectId: project.id, title: 'Fake pane fixture' }),
+  });
+  const fakeCommand = [
+    'evcod-warp',
+    'fake',
+    '--core',
+    coreBase,
+    '--api-key',
+    apiKey,
+    '--conversation',
+    fakeConversation.id,
+    '--terminal',
+    '--pane',
+    paneA.id,
+  ]
+    .map(shellQuote)
+    .join(' ');
+  await api(`/api/terminal/panes/${paneA.id}/input`, {
+    method: 'POST',
+    body: JSON.stringify({ data: `${fakeCommand}\r`, encoding: 'utf8' }),
+  });
   await waitForPaneText(paneA.id, 'evcod-warp fake bound to conversation');
+  await page.getByRole('button', { name: 'Sync' }).click();
+  await page.getByRole('button', { name: /Fake pane fixture/ }).click();
   await expect(page.locator('.agent-state')).toContainText(/fake \/ idle|fake \/ running/);
   await page.getByRole('textbox', { name: 'Send a prompt' }).fill('pane-a-sync');
   await page.getByRole('button', { name: /^Send$/ }).click();
@@ -186,5 +215,6 @@ try {
   if (projectId) {
     await api(`/api/projects/${projectId}`, { method: 'DELETE' }).catch(() => {});
   }
+  await rm(projectRoot, { recursive: true, force: true }).catch(() => {});
   await browser?.close().catch(() => {});
 }

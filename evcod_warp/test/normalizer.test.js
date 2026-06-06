@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeAcpNotification, normalizeClaudeEvent, normalizeCodexEvent } from '../src/normalizer.js';
+import {
+  normalizeAcpNotification,
+  normalizeClaudeEvent,
+  normalizeClaudeTranscriptLine,
+  normalizeCodexEvent,
+  normalizeCodexTranscriptLine,
+  normalizeGeminiTranscriptMessage,
+  normalizeQwenTranscriptLine,
+} from '../src/normalizer.js';
 
 test('normalizes Claude stream-json assistant blocks', () => {
   const messages = normalizeClaudeEvent({
@@ -41,4 +49,94 @@ test('normalizes Codex events', () => {
   const messages = normalizeCodexEvent({ type: 'tool_result', output: 'done', status: 'completed' });
   assert.equal(messages[0].kind, 'tool_result');
   assert.equal(messages[0].content, 'done');
+});
+
+test('normalizes Claude transcript assistant, tool result, and usage records', () => {
+  const assistant = normalizeClaudeTranscriptLine({
+    type: 'assistant',
+    message: {
+      content: [
+        { type: 'thinking', thinking: 'plan' },
+        { type: 'tool_use', id: 'tool-1', name: 'Write', input: { file_path: 'hello.txt' } },
+        { type: 'text', text: 'done' },
+      ],
+    },
+  });
+  assert.deepEqual(assistant.map((message) => message.kind), ['reasoning', 'tool_call', 'text']);
+  assert.equal(assistant[0].status, 'completed');
+  assert.equal(assistant[1].payload.toolCallId, 'tool-1');
+
+  const toolResult = normalizeClaudeTranscriptLine({
+    type: 'user',
+    message: { content: [{ type: 'tool_result', tool_use_id: 'tool-1', content: 'ok' }] },
+  });
+  assert.equal(toolResult[0].kind, 'tool_result');
+  assert.equal(toolResult[0].payload.toolCallId, 'tool-1');
+
+  const usage = normalizeClaudeTranscriptLine({ type: 'result', uuid: 'r1', usage: { input_tokens: 1, output_tokens: 2 } });
+  assert.equal(usage[0].kind, 'usage');
+  assert.equal(usage[0].finalizesTurn, true);
+});
+
+test('normalizes Codex rollout transcript records', () => {
+  const text = normalizeCodexTranscriptLine({
+    type: 'response_item',
+    timestamp: 't1',
+    payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hello' }] },
+  });
+  assert.equal(text[0].kind, 'text');
+  assert.equal(text[0].content, 'hello');
+
+  const call = normalizeCodexTranscriptLine({
+    type: 'response_item',
+    payload: { type: 'function_call', call_id: 'call-1', name: 'shell', arguments: '{"cmd":"pwd"}' },
+  });
+  assert.equal(call[0].kind, 'tool_call');
+  assert.deepEqual(call[0].payload.input, { cmd: 'pwd' });
+
+  const result = normalizeCodexTranscriptLine({
+    type: 'response_item',
+    payload: { type: 'function_call_output', call_id: 'call-1', output: 'ok' },
+  });
+  assert.equal(result[0].kind, 'tool_result');
+  assert.equal(result[0].payload.toolCallId, 'call-1');
+
+  const complete = normalizeCodexTranscriptLine({ type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } });
+  assert.equal(complete[0].finalizesTurn, true);
+});
+
+test('normalizes Qwen transcript records', () => {
+  const messages = normalizeQwenTranscriptLine({
+    type: 'assistant',
+    uuid: 'a1',
+    message: {
+      role: 'model',
+      parts: [{ text: 'answer' }, { functionCall: { id: 'tool-1', name: 'read_file', args: { path: 'a.txt' } } }],
+    },
+    usageMetadata: { totalTokenCount: 9 },
+  });
+  assert.deepEqual(messages.map((message) => message.kind), ['text', 'tool_call', 'usage']);
+  assert.equal(messages[1].payload.toolName, 'read_file');
+  assert.equal(messages[2].finalizesTurn, true);
+
+  const result = normalizeQwenTranscriptLine({
+    type: 'tool_result',
+    message: { role: 'user', parts: [{ functionResponse: { id: 'tool-1', name: 'read_file', response: { output: 'body' } } }] },
+  });
+  assert.equal(result[0].kind, 'tool_result');
+  assert.equal(result[0].content, 'body');
+});
+
+test('normalizes Gemini chat-file messages', () => {
+  assert.deepEqual(normalizeGeminiTranscriptMessage({ type: 'user', content: [{ text: 'skip me' }] }), []);
+  const messages = normalizeGeminiTranscriptMessage({
+    id: 'm1',
+    type: 'gemini',
+    thoughts: [{ subject: 'plan', description: 'inspect' }],
+    content: 'answer',
+    tokens: { input: 2, output: 3, total: 5 },
+  });
+  assert.deepEqual(messages.map((message) => message.kind), ['reasoning', 'text', 'usage']);
+  assert.equal(messages[0].content, 'plan\ninspect');
+  assert.equal(messages[2].finalizesTurn, true);
 });
