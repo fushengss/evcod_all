@@ -1,0 +1,147 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "evcod Core REST API",
+    "version": "0.1.0"
+  },
+  "servers": [{ "url": "http://127.0.0.1:4865" }],
+  "security": [{ "bearerAuth": [] }],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer" }
+    },
+    "schemas": {
+      "Project": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "path": { "type": "string" },
+          "createdAt": { "type": "string" },
+          "updatedAt": { "type": "string" }
+        }
+      },
+      "TerminalPane": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "projectId": { "type": ["string", "null"] },
+          "title": { "type": "string" },
+          "cwd": { "type": "string" },
+          "rows": { "type": "integer" },
+          "cols": { "type": "integer" },
+          "createdAt": { "type": "string" },
+          "status": { "type": "string" }
+        }
+      },
+      "Conversation": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "projectId": { "type": ["string", "null"] },
+          "title": { "type": "string" },
+          "createdAt": { "type": "string" },
+          "updatedAt": { "type": "string" }
+        }
+      },
+      "ChatMessage": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "conversationId": { "type": "string" },
+          "role": { "type": "string" },
+          "kind": { "type": "string" },
+          "content": { "type": "string" },
+          "createdAt": { "type": "string" }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/api/system": {
+      "get": {
+        "summary": "Get core status and capabilities",
+        "responses": { "200": { "description": "System information" } }
+      }
+    },
+    "/api/projects": {
+      "get": {
+        "summary": "List projects",
+        "responses": { "200": { "description": "Projects" } }
+      },
+      "post": {
+        "summary": "Add project",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name", "path"],
+                "properties": {
+                  "name": { "type": "string" },
+                  "path": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Project" } }
+      }
+    },
+    "/api/projects/{id}": {
+      "delete": {
+        "summary": "Delete project",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "204": { "description": "Deleted" } }
+      }
+    },
+    "/api/terminal/panes": {
+      "get": {
+        "summary": "List live panes",
+        "responses": { "200": { "description": "Terminal panes" } }
+      },
+      "post": {
+        "summary": "Create terminal pane",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "projectId": { "type": "string" },
+                  "rows": { "type": "integer" },
+                  "cols": { "type": "integer" }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Terminal pane" } }
+      }
+    },
+    "/api/conversations": {
+      "get": {
+        "summary": "List conversations",
+        "responses": { "200": { "description": "Conversations" } }
+      },
+      "post": {
+        "summary": "Create conversation",
+        "responses": { "200": { "description": "Conversation" } }
+      }
+    },
+    "/api/conversations/{id}/messages": {
+      "get": {
+        "summary": "List messages",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Messages" } }
+      },
+      "post": {
+        "summary": "Send message",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Created messages" } }
+      }
+    }
+  }
+}
+

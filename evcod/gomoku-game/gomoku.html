@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Gomoku 15x15</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #2c3e50;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 100vh;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+}
+.container {
+  background: #e8d5a3;
+  padding: 30px 30px 25px;
+  border-radius: 18px;
+  box-shadow: 0 12px 40px rgba(0,0,0,0.5);
+  text-align: center;
+}
+h1 { font-size: 24px; color: #3e2723; margin-bottom: 18px; letter-spacing: 2px; }
+.turn-indicator {
+  font-size: 16px;
+  font-weight: 600;
+  margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+.turn-dot {
+  display: inline-block;
+  width: 18px; height: 18px;
+  border-radius: 50%;
+  border: 2px solid #555;
+}
+.turn-dot.black { background: #1a1a1a; }
+.turn-dot.white { background: #f5f5f5; }
+canvas {
+  display: block;
+  margin: 0 auto;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px rgba(0,0,0,0.2);
+  cursor: pointer;
+}
+.status {
+  margin-top: 14px;
+  font-size: 18px;
+  font-weight: 600;
+  min-height: 30px;
+  color: #3e2723;
+}
+button {
+  margin-top: 12px;
+  padding: 10px 36px;
+  font-size: 16px;
+  font-weight: 600;
+  border: none;
+  border-radius: 8px;
+  background: #5d4037;
+  color: #f5f0e0;
+  cursor: pointer;
+  transition: background 0.2s;
+}
+button:hover { background: #3e2723; }
+button:active { transform: scale(0.97); }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>GOMOKU</h1>
+  <div class="turn-indicator">
+    <span>Turn:</span>
+    <span class="turn-dot black" id="turnDot"></span>
+    <span id="turnLabel">Black</span>
+  </div>
+  <canvas id="board" width="540" height="540"></canvas>
+  <div class="status" id="status"></div>
+  <button id="resetBtn">↻ New Game</button>
+</div>
+<script>
+const SIZE = 15;
+const CELL = 36;
+const PADDING = 18;
+const canvas = document.getElementById('board');
+const ctx = canvas.getContext('2d');
+const turnDot = document.getElementById('turnDot');
+const turnLabel = document.getElementById('turnLabel');
+const statusEl = document.getElementById('status');
+
+let board = Array.from({ length: SIZE }, () => Array(SIZE).fill(null));
+let currentPlayer = 'black';
+let gameOver = false;
+
+function drawBoard() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  ctx.fillStyle = '#e8d5a3';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.strokeStyle = '#5d4037';
+  ctx.lineWidth = 1;
+
+  for (let i = 0; i < SIZE; i++) {
+    ctx.beginPath();
+    ctx.moveTo(PADDING, PADDING + i * CELL);
+    ctx.lineTo(PADDING + (SIZE - 1) * CELL, PADDING + i * CELL);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(PADDING + i * CELL, PADDING);
+    ctx.lineTo(PADDING + i * CELL, PADDING + (SIZE - 1) * CELL);
+    ctx.stroke();
+  }
+
+  for (let r = 0; r < SIZE; r++) {
+    for (let c = 0; c < SIZE; c++) {
+      const stone = board[r][c];
+      if (!stone) continue;
+      const x = PADDING + c * CELL;
+      const y = PADDING + r * CELL;
+      const grad = ctx.createRadialGradient(x - 4, y - 4, 2, x, y, CELL / 2 - 2);
+      if (stone === 'black') {
+        grad.addColorStop(0, '#555');
+        grad.addColorStop(1, '#111');
+      } else {
+        grad.addColorStop(0, '#fff');
+        grad.addColorStop(1, '#bbb');
+      }
+      ctx.beginPath();
+      ctx.arc(x, y, CELL / 2 - 3, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = stone === 'black' ? '#000' : '#999';
+      ctx.lineWidth = 0.5;
+      ctx.stroke();
+    }
+  }
+
+  const dots = [[3,3],[3,7],[3,11],[7,3],[7,7],[7,11],[11,3],[11,7],[11,11]];
+  for (const [r, c] of dots) {
+    ctx.beginPath();
+    ctx.arc(PADDING + c * CELL, PADDING + r * CELL, 3, 0, Math.PI * 2);
+    ctx.fillStyle = '#5d4037';
+    ctx.fill();
+  }
+}
+
+function checkWin(row, col, player) {
+  const directions = [[1,0],[0,1],[1,1],[1,-1]];
+  for (const [dr, dc] of directions) {
+    let count = 1;
+    for (let sign = -1; sign <= 1; sign += 2) {
+      let r = row + dr * sign, c = col + dc * sign;
+      while (r >= 0 && r < SIZE && c >= 0 && c < SIZE && board[r][c] === player) {
+        count++;
+        r += dr * sign;
+        c += dc * sign;
+      }
+    }
+    if (count >= 5) return true;
+  }
+  return false;
+}
+
+function isDraw() {
+  for (let r = 0; r < SIZE; r++)
+    for (let c = 0; c < SIZE; c++)
+      if (!board[r][c]) return false;
+  return true;
+}
+
+function updateTurnUi() {
+  turnDot.className = 'turn-dot ' + currentPlayer;
+  turnLabel.textContent = currentPlayer === 'black' ? 'Black' : 'White';
+}
+
+function handleClick(e) {
+  if (gameOver) return;
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  const x = mx * scaleX;
+  const y = my * scaleY;
+  const col = Math.round((x - PADDING) / CELL);
+  const row = Math.round((y - PADDING) / CELL);
+  if (row < 0 || row >= SIZE || col < 0 || col >= SIZE) return;
+  if (board[row][col]) return;
+
+  board[row][col] = currentPlayer;
+  drawBoard();
+
+  if (checkWin(row, col, currentPlayer)) {
+    gameOver = true;
+    const name = currentPlayer === 'black' ? 'Black' : 'White';
+    statusEl.textContent = `🏆 ${name} wins!`;
+    return;
+  }
+
+  if (isDraw()) {
+    gameOver = true;
+    statusEl.textContent = '🤝 Draw!';
+    return;
+  }
+
+  currentPlayer = currentPlayer === 'black' ? 'white' : 'black';
+  updateTurnUi();
+  statusEl.textContent = '';
+}
+
+function resetGame() {
+  board = Array.from({ length: SIZE }, () => Array(SIZE).fill(null));
+  currentPlayer = 'black';
+  gameOver = false;
+  statusEl.textContent = '';
+  updateTurnUi();
+  drawBoard();
+}
+
+canvas.addEventListener('click', handleClick);
+document.getElementById('resetBtn').addEventListener('click', resetGame);
+
+drawBoard();
+updateTurnUi();
+</script>
+</body>
+</html>
