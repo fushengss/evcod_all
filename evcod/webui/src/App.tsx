@@ -349,6 +349,7 @@ function App() {
   return (
     <main
       className={cx('samuxy-shell', railExpanded && 'rail-expanded', resizing && 'resizing', rightPanelCollapsed && 'panel-collapsed', isSettings && 'settings-view')}
+      data-theme={frontendSettings.uiStyle}
       style={{ '--right-width': `${rightPanelWidth}px` } as CSSProperties}
     >
       <Sidebar

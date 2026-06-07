@@ -12,7 +12,10 @@ export type CoreConnection = {
   notes?: string;
 };
 
+export type FrontendUiStyle = 'forest' | 'graphite' | 'paper' | 'cyber' | 'ember';
+
 export type FrontendSettings = {
+  uiStyle: FrontendUiStyle;
   terminalFontFamily: string;
   terminalFontSize: number;
   terminalLineHeight: number;

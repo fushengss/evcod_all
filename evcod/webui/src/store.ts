@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { CoreConnection, FrontendSettings } from './types';
+import type { CoreConnection, FrontendSettings, FrontendUiStyle } from './types';
 
 export type AppMode = 'terminal' | 'conversation';
 export type AppView = 'workspace' | 'settings';
@@ -54,6 +54,7 @@ const defaultCore: CoreConnection = {
 };
 
 export const DEFAULT_FRONTEND_SETTINGS: FrontendSettings = {
+  uiStyle: 'forest',
   terminalFontFamily: 'Maple Mono NF CN, Hack Nerd Font Mono, Cascadia Code, Cascadia Mono, Consolas, monospace',
   terminalFontSize: 13,
   terminalLineHeight: 1.2,
@@ -204,12 +205,17 @@ export const useAppStore = create<AppStore>()(
 function sanitizeFrontendSettings(patch: Partial<FrontendSettings>): Partial<FrontendSettings> {
   return {
     ...patch,
+    ...(patch.uiStyle !== undefined ? { uiStyle: sanitizeUiStyle(patch.uiStyle) } : {}),
     ...(patch.terminalFontSize !== undefined ? { terminalFontSize: clampNumber(patch.terminalFontSize, 10, 24) } : {}),
     ...(patch.terminalLineHeight !== undefined ? { terminalLineHeight: clampNumber(patch.terminalLineHeight, 1, 1.8) } : {}),
     ...(patch.terminalScrollback !== undefined ? { terminalScrollback: clampNumber(patch.terminalScrollback, 500, 50000) } : {}),
     ...(patch.terminalRows !== undefined ? { terminalRows: clampNumber(patch.terminalRows, 10, 80) } : {}),
     ...(patch.terminalCols !== undefined ? { terminalCols: clampNumber(patch.terminalCols, 40, 240) } : {}),
   };
+}
+
+function sanitizeUiStyle(value: FrontendUiStyle): FrontendUiStyle {
+  return ['forest', 'graphite', 'paper', 'cyber', 'ember'].includes(value) ? value : 'forest';
 }
 
 function clampNumber(value: number, min: number, max: number) {

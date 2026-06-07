@@ -6,6 +6,7 @@ import {
   Folder,
   Info,
   KeyRound,
+  Palette,
   Plug,
   Plus,
   RefreshCw,
@@ -19,7 +20,7 @@ import { CoreApi } from '../api';
 import { useAppStore } from '../store';
 import { cx } from '../lib';
 import { confirmDialog, toast, toastError } from '../feedback';
-import type { CoreConnection, CoreRuntimeSettings } from '../types';
+import type { CoreConnection, CoreRuntimeSettings, FrontendUiStyle } from '../types';
 import { DirectoryPicker } from './DirectoryPicker';
 
 const AGENTS = ['claude', 'opencode', 'codex', 'gemini', 'qwen'];
@@ -29,6 +30,14 @@ const OPENCODE_MODELS = [
   'opencode/mimo-v2.5-free',
   'opencode/minimax-m3-free',
   'opencode/nemotron-3-ultra-free',
+];
+
+const UI_STYLES: Array<{ id: FrontendUiStyle; name: string; swatches: string[] }> = [
+  { id: 'forest', name: 'Forest', swatches: ['#080a08', '#9fd067', '#6db7c4'] },
+  { id: 'graphite', name: 'Graphite', swatches: ['#0b0d10', '#9ea7b3', '#d2d8de'] },
+  { id: 'paper', name: 'Paper', swatches: ['#f6f2e8', '#1e5b4f', '#b45f43'] },
+  { id: 'cyber', name: 'Cyber', swatches: ['#070817', '#00e5ff', '#ff4fd8'] },
+  { id: 'ember', name: 'Ember', swatches: ['#120b08', '#ff9b54', '#6fd0a5'] },
 ];
 
 type CoreDraft = Omit<CoreConnection, 'id'>;
@@ -291,6 +300,29 @@ export function SettingsPage(props: {
             </button>
           </div>
           <div className="settings-form two">
+            <div className="style-field span-2">
+              <span className="settings-label">
+                <Palette size={14} /> UI style
+              </span>
+              <div className="style-picker" role="radiogroup" aria-label="UI style">
+                {UI_STYLES.map((style) => (
+                  <button
+                    className={cx('style-option', frontendSettings.uiStyle === style.id && 'selected')}
+                    key={style.id}
+                    onClick={() => updateFrontendSettings({ uiStyle: style.id })}
+                    role="radio"
+                    aria-checked={frontendSettings.uiStyle === style.id}
+                  >
+                    <span className="style-swatches">
+                      {style.swatches.map((color) => (
+                        <i key={color} style={{ backgroundColor: color }} />
+                      ))}
+                    </span>
+                    <strong>{style.name}</strong>
+                  </button>
+                ))}
+              </div>
+            </div>
             <label className="span-2">
               Terminal font family
               <input

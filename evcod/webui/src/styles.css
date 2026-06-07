@@ -37,6 +37,7 @@
   --accent-line: rgba(159, 208, 103, 0.55);
   --accent-glow: rgba(159, 208, 103, 0.22);
   --info: #6db7c4;
+  --info-soft: rgba(109, 183, 196, 0.12);
   --warning: #e0c46b;
   --danger: #e2777a;
   --danger-soft: rgba(226, 119, 122, 0.14);
@@ -55,6 +56,12 @@
   --shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
   --shadow-lg: 0 22px 60px rgba(0, 0, 0, 0.55);
   --ring: 0 0 0 2px rgba(159, 208, 103, 0.55);
+  --control-bg: rgba(0, 0, 0, 0.28);
+  --control-focus-bg: rgba(0, 0, 0, 0.36);
+  --app-bg:
+    radial-gradient(1200px 800px at 12% -10%, rgba(159, 208, 103, 0.05), transparent 60%),
+    radial-gradient(900px 600px at 100% 0%, rgba(109, 183, 196, 0.04), transparent 55%),
+    var(--bg);
 
   /* Motion */
   --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
@@ -86,9 +93,160 @@ body,
 body {
   min-width: 320px;
   overflow: hidden;
-  background:
-    radial-gradient(1200px 800px at 12% -10%, rgba(159, 208, 103, 0.05), transparent 60%),
-    radial-gradient(900px 600px at 100% 0%, rgba(109, 183, 196, 0.04), transparent 55%),
+  background: var(--bg);
+}
+
+.samuxy-shell[data-theme="graphite"] {
+  --bg: #0b0d10;
+  --bg-1: #11151a;
+  --bg-2: #171c22;
+  --bg-3: #1d242b;
+  --surface: rgba(224, 230, 236, 0.052);
+  --surface-1: rgba(224, 230, 236, 0.078);
+  --surface-2: rgba(224, 230, 236, 0.12);
+  --hover: rgba(224, 230, 236, 0.072);
+  --fg: #eef2f6;
+  --fg-muted: rgba(238, 242, 246, 0.64);
+  --fg-dim: rgba(238, 242, 246, 0.42);
+  --fg-faint: rgba(238, 242, 246, 0.25);
+  --border: rgba(238, 242, 246, 0.11);
+  --border-soft: rgba(238, 242, 246, 0.065);
+  --border-strong: rgba(238, 242, 246, 0.18);
+  --accent: #9ea7b3;
+  --accent-bright: #d2d8de;
+  --accent-deep: #68717c;
+  --accent-soft: rgba(158, 167, 179, 0.16);
+  --accent-line: rgba(183, 194, 206, 0.55);
+  --accent-glow: rgba(158, 167, 179, 0.22);
+  --info: #7bb7d8;
+  --info-soft: rgba(123, 183, 216, 0.12);
+  --warning: #d8bf77;
+  --danger: #db7b7f;
+  --git-added: #8fcb8b;
+  --git-modified: #d8bf77;
+  --git-deleted: #db7b7f;
+  --git-renamed: #7bb7d8;
+  --git-untracked: #9ea7b3;
+  --app-bg:
+    linear-gradient(135deg, rgba(210, 216, 222, 0.045), transparent 36%),
+    linear-gradient(315deg, rgba(123, 183, 216, 0.04), transparent 42%),
+    var(--bg);
+}
+
+.samuxy-shell[data-theme="paper"] {
+  color-scheme: light;
+  --bg: #f6f2e8;
+  --bg-1: #eee7d8;
+  --bg-2: #e7decf;
+  --bg-3: #ddd2c0;
+  --surface: rgba(45, 38, 28, 0.055);
+  --surface-1: rgba(45, 38, 28, 0.08);
+  --surface-2: rgba(45, 38, 28, 0.12);
+  --hover: rgba(45, 38, 28, 0.08);
+  --fg: #211d19;
+  --fg-muted: rgba(33, 29, 25, 0.68);
+  --fg-dim: rgba(33, 29, 25, 0.46);
+  --fg-faint: rgba(33, 29, 25, 0.28);
+  --border: rgba(53, 43, 31, 0.16);
+  --border-soft: rgba(53, 43, 31, 0.095);
+  --border-strong: rgba(53, 43, 31, 0.24);
+  --accent: #1e5b4f;
+  --accent-bright: #0f3f37;
+  --accent-deep: #0d332d;
+  --accent-soft: rgba(30, 91, 79, 0.13);
+  --accent-line: rgba(30, 91, 79, 0.48);
+  --accent-glow: rgba(30, 91, 79, 0.14);
+  --info: #437891;
+  --info-soft: rgba(67, 120, 145, 0.11);
+  --warning: #a77a28;
+  --danger: #b45f43;
+  --danger-soft: rgba(180, 95, 67, 0.13);
+  --git-added: #2f7d4b;
+  --git-modified: #a77a28;
+  --git-deleted: #b45f43;
+  --git-renamed: #437891;
+  --git-untracked: #776c5f;
+  --control-bg: rgba(255, 255, 255, 0.62);
+  --control-focus-bg: rgba(255, 255, 255, 0.82);
+  --shadow: 0 8px 22px rgba(72, 56, 34, 0.16);
+  --shadow-lg: 0 22px 58px rgba(72, 56, 34, 0.22);
+  --app-bg:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.62), transparent 34%),
+    radial-gradient(900px 620px at 8% 12%, rgba(30, 91, 79, 0.075), transparent 58%),
+    var(--bg);
+}
+
+.samuxy-shell[data-theme="cyber"] {
+  --bg: #070817;
+  --bg-1: #0c0f25;
+  --bg-2: #111632;
+  --bg-3: #171d3f;
+  --surface: rgba(0, 229, 255, 0.048);
+  --surface-1: rgba(255, 79, 216, 0.06);
+  --surface-2: rgba(0, 229, 255, 0.105);
+  --hover: rgba(0, 229, 255, 0.075);
+  --fg: #edf7ff;
+  --fg-muted: rgba(237, 247, 255, 0.65);
+  --fg-dim: rgba(237, 247, 255, 0.42);
+  --fg-faint: rgba(237, 247, 255, 0.25);
+  --border: rgba(0, 229, 255, 0.16);
+  --border-soft: rgba(255, 79, 216, 0.095);
+  --border-strong: rgba(0, 229, 255, 0.28);
+  --accent: #00e5ff;
+  --accent-bright: #7af4ff;
+  --accent-deep: #0098ad;
+  --accent-soft: rgba(0, 229, 255, 0.15);
+  --accent-line: rgba(0, 229, 255, 0.62);
+  --accent-glow: rgba(0, 229, 255, 0.24);
+  --info: #ff4fd8;
+  --info-soft: rgba(255, 79, 216, 0.12);
+  --warning: #ffe66d;
+  --danger: #ff6b8a;
+  --git-added: #79f2a6;
+  --git-modified: #ffe66d;
+  --git-deleted: #ff6b8a;
+  --git-renamed: #00e5ff;
+  --git-untracked: #ff4fd8;
+  --app-bg:
+    radial-gradient(900px 640px at 9% 5%, rgba(0, 229, 255, 0.09), transparent 58%),
+    radial-gradient(780px 560px at 96% 16%, rgba(255, 79, 216, 0.08), transparent 58%),
+    linear-gradient(180deg, #070817, #050611);
+}
+
+.samuxy-shell[data-theme="ember"] {
+  --bg: #120b08;
+  --bg-1: #1b110c;
+  --bg-2: #23170f;
+  --bg-3: #2c1d13;
+  --surface: rgba(255, 207, 163, 0.055);
+  --surface-1: rgba(255, 207, 163, 0.082);
+  --surface-2: rgba(255, 207, 163, 0.125);
+  --hover: rgba(255, 207, 163, 0.075);
+  --fg: #fff3e7;
+  --fg-muted: rgba(255, 243, 231, 0.66);
+  --fg-dim: rgba(255, 243, 231, 0.43);
+  --fg-faint: rgba(255, 243, 231, 0.26);
+  --border: rgba(255, 207, 163, 0.13);
+  --border-soft: rgba(255, 207, 163, 0.075);
+  --border-strong: rgba(255, 207, 163, 0.22);
+  --accent: #ff9b54;
+  --accent-bright: #ffc18b;
+  --accent-deep: #b85f22;
+  --accent-soft: rgba(255, 155, 84, 0.15);
+  --accent-line: rgba(255, 155, 84, 0.58);
+  --accent-glow: rgba(255, 155, 84, 0.22);
+  --info: #6fd0a5;
+  --info-soft: rgba(111, 208, 165, 0.12);
+  --warning: #f2ce73;
+  --danger: #f07167;
+  --git-added: #6fd0a5;
+  --git-modified: #f2ce73;
+  --git-deleted: #f07167;
+  --git-renamed: #78c6d8;
+  --git-untracked: #be9675;
+  --app-bg:
+    radial-gradient(820px 600px at 18% 3%, rgba(255, 155, 84, 0.095), transparent 58%),
+    radial-gradient(720px 520px at 100% 20%, rgba(111, 208, 165, 0.055), transparent 58%),
     var(--bg);
 }
 
@@ -148,7 +306,7 @@ select {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   outline: 0;
-  background: rgba(0, 0, 0, 0.28);
+  background: var(--control-bg);
   color: var(--fg);
   transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease), background-color var(--dur) var(--ease);
 }
@@ -179,7 +337,7 @@ textarea:focus,
 select:focus {
   border-color: var(--accent-line);
   box-shadow: 0 0 0 3px var(--accent-soft);
-  background: rgba(0, 0, 0, 0.36);
+  background: var(--control-focus-bg);
 }
 
 .muted { color: var(--fg-muted); }
@@ -198,7 +356,7 @@ select:focus {
   width: 100vw;
   height: 100vh;
   min-height: 600px;
-  background: var(--bg);
+  background: var(--app-bg);
 }
 .samuxy-shell.rail-expanded {
   grid-template-columns: 248px minmax(0, 1fr);
@@ -803,8 +961,8 @@ button.danger { color: #ffc9c6; }
   overflow-y: auto;
   padding: 18px;
   background:
-    radial-gradient(820px 520px at 5% 10%, rgba(159, 208, 103, 0.07), transparent 58%),
-    radial-gradient(720px 460px at 96% 18%, rgba(109, 183, 196, 0.055), transparent 60%),
+    radial-gradient(820px 520px at 5% 10%, var(--accent-glow), transparent 58%),
+    radial-gradient(720px 460px at 96% 18%, var(--info-soft), transparent 60%),
     var(--bg-1);
 }
 .settings-hero {
@@ -969,6 +1127,63 @@ button.danger { color: #ffc9c6; }
   font-weight: 700;
   letter-spacing: 0.03em;
   text-transform: uppercase;
+}
+.settings-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.style-field {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.style-picker {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 7px;
+}
+.style-option {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  padding: 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  text-align: left;
+}
+.style-option:hover {
+  background: var(--hover);
+  border-color: var(--border-strong);
+}
+.style-option.selected {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+.style-option strong {
+  overflow: hidden;
+  color: var(--fg);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.style-swatches {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  height: 20px;
+  overflow: hidden;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+}
+.style-swatches i {
+  min-width: 0;
 }
 .settings-form .span-2 {
   grid-column: 1 / -1;
@@ -2275,6 +2490,7 @@ button.danger { color: #ffc9c6; }
   .samuxy-shell.panel-collapsed .content-row,
   .content-row { grid-template-columns: minmax(0, 1fr); }
   .resize-handle, .right-panel { display: none; }
+  .style-picker { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 760px) {
   .samuxy-shell,
@@ -2284,6 +2500,7 @@ button.danger { color: #ffc9c6; }
   }
   .project-rail { display: none; }
   .window-title .title-path { display: none; }
+  .style-picker { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (prefers-reduced-motion: reduce) {
