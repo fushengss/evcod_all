@@ -1,21 +1,27 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowDownToLine,
   ArrowUpFromLine,
   Check,
   ChevronDown,
+  ChevronUp,
+  Columns2,
   GitBranch,
   Hash,
   History,
+  Minus,
+  Pilcrow,
   Plus,
   RefreshCw,
+  Rows3,
   Undo2,
 } from 'lucide-react';
 import { CoreApi } from '../api';
-import { cx, diffLineKind, gitStatusMeta } from '../lib';
+import { cx, gitStatusMeta } from '../lib';
 import { confirmDialog, toast, toastError } from '../feedback';
-import type { GitBranch as GitBranchT, GitCommit, GitFileStatus, GitStashEntry, GitStatus } from '../types';
+import type { GitBranch as GitBranchT, GitCommit, GitDiffContent, GitFileStatus, GitStashEntry, GitStatus } from '../types';
+import { MonacoDiffViewer, type MonacoDiffHandle } from './MonacoEditors';
 
 type SubTab = 'changes' | 'history' | 'stash';
 
@@ -25,13 +31,17 @@ export function GitPanel(props: { api?: CoreApi; activeProjectId?: string; activ
   const [commits, setCommits] = useState<GitCommit[]>();
   const [stashes, setStashes] = useState<GitStashEntry[]>();
   const [selected, setSelected] = useState<GitFileStatus>();
-  const [diff, setDiff] = useState('');
+  const [diffContent, setDiffContent] = useState<GitDiffContent>();
+  const [diffLoading, setDiffLoading] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [tab, setTab] = useState<SubTab>('changes');
   const [branchMenu, setBranchMenu] = useState(false);
   const [newBranch, setNewBranch] = useState('');
   const [busy, setBusy] = useState(false);
+  const [sideBySide, setSideBySide] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth > 900));
+  const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
+  const diffRef = useRef<MonacoDiffHandle>(null);
 
   const { api, activeProjectId, activeWorktreeId } = props;
 
@@ -56,11 +66,21 @@ export function GitPanel(props: { api?: CoreApi; activeProjectId?: string; activ
 
   useEffect(() => {
     setSelected(undefined);
-    setDiff('');
+    setDiffContent(undefined);
     setCommits(undefined);
     setStashes(undefined);
     void refreshGit();
   }, [refreshGit]);
+
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 900px)');
+    const sync = () => {
+      if (media.matches) setSideBySide(false);
+    };
+    sync();
+    media.addEventListener('change', sync);
+    return () => media.removeEventListener('change', sync);
+  }, []);
 
   useEffect(() => {
     if (tab === 'history' && !commits && api && activeProjectId) {
@@ -92,12 +112,16 @@ export function GitPanel(props: { api?: CoreApi; activeProjectId?: string; activ
   async function selectFile(file: GitFileStatus) {
     if (!api || !activeProjectId) return;
     setSelected(file);
+    setDiffContent(undefined);
+    setDiffLoading(true);
     try {
-      const result = await api.gitDiff(activeProjectId, file.path, file.staged, activeWorktreeId);
-      setDiff(result.diff);
+      const result = await api.gitDiffContent(activeProjectId, file.path, file.staged, activeWorktreeId);
+      setDiffContent(result);
     } catch (error) {
-      setDiff('');
+      setDiffContent(undefined);
       toastError(error, 'Could not load diff');
+    } finally {
+      setDiffLoading(false);
     }
   }
 
@@ -116,7 +140,7 @@ export function GitPanel(props: { api?: CoreApi; activeProjectId?: string; activ
   async function discard(file: GitFileStatus) {
     const ok = await confirmDialog({
       title: 'Discard changes?',
-      message: `Local changes to “${file.path}” will be lost.`,
+      message: `Local changes to "${file.path}" will be lost.`,
       confirmLabel: 'Discard',
       danger: true,
     });
@@ -124,7 +148,7 @@ export function GitPanel(props: { api?: CoreApi; activeProjectId?: string; activ
     await run('Changes discarded', () => api!.gitDiscard(activeProjectId!, [file.path], activeWorktreeId));
     if (selected?.path === file.path) {
       setSelected(undefined);
-      setDiff('');
+      setDiffContent(undefined);
     }
   }
 
@@ -132,7 +156,7 @@ export function GitPanel(props: { api?: CoreApi; activeProjectId?: string; activ
     setBranchMenu(false);
     if (status?.branch === branch) return;
     setSelected(undefined);
-    setDiff('');
+    setDiffContent(undefined);
     await run(`Switched to ${branch}`, () => api!.gitCheckout(activeProjectId!, branch, false, activeWorktreeId), { history: true });
   }
 
@@ -145,8 +169,56 @@ export function GitPanel(props: { api?: CoreApi; activeProjectId?: string; activ
   }
 
   const files = status?.files ?? [];
-  const stagedCount = files.filter((file) => file.staged).length;
+  const stagedFiles = useMemo(() => files.filter((file) => file.staged), [files]);
+  const unstagedFiles = useMemo(() => files.filter((file) => !file.staged), [files]);
+  const stagedCount = stagedFiles.length;
   const hasChanges = files.length > 0;
+
+  function renderChangeSection(title: string, items: GitFileStatus[]) {
+    return (
+      <div className="change-section">
+        <div className="change-section-head">
+          <span>{title}</span>
+          <em>{items.length}</em>
+        </div>
+        {items.length === 0 ? <p className="muted tiny pad">No files.</p> : null}
+        {items.map((file) => {
+          const meta = gitStatusMeta(file.status);
+          return (
+            <div
+              className={cx('change-row', selected?.path === file.path && selected?.staged === file.staged && 'active')}
+              key={`${file.path}-${file.staged}-${file.index}-${file.worktree}`}
+              onClick={() => selectFile(file)}
+            >
+              <span className={cx('git-badge', meta.tone)}>{meta.label}</span>
+              <span className="change-path" title={file.path}>{file.path}</span>
+              <span className="change-actions">
+                <button
+                  className="icon-btn xs"
+                  title={file.staged ? 'Unstage' : 'Stage'}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void run(file.staged ? 'Unstaged' : 'Staged', () => (
+                      file.staged
+                        ? api!.gitUnstage(activeProjectId!, [file.path], activeWorktreeId)
+                        : api!.gitStage(activeProjectId!, [file.path], activeWorktreeId)
+                    ));
+                  }}
+                >
+                  {file.staged ? <Minus size={12} /> : <Plus size={12} />}
+                </button>
+                {!file.staged ? (
+                  <button className="icon-btn xs danger" aria-label="Discard" title="Discard" onClick={(event) => { event.stopPropagation(); void discard(file); }}>
+                    <Undo2 size={12} />
+                  </button>
+                ) : null}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
 
   if (!activeProjectId) {
     return (
@@ -227,12 +299,12 @@ export function GitPanel(props: { api?: CoreApi; activeProjectId?: string; activ
               onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') void commit(); }} />
             <div className="commit-actions">
               <button className="ghost-sm" disabled={!hasChanges || busy}
-                onClick={() => run('Staged all', () => api!.gitStage(activeProjectId!, files.map((file) => file.path), activeWorktreeId))}>
+                onClick={() => run('Staged all', () => api!.gitStage(activeProjectId!, unstagedFiles.map((file) => file.path), activeWorktreeId))}>
                 Stage all
               </button>
               {stagedCount > 0 ? (
                 <button className="ghost-sm" disabled={busy}
-                  onClick={() => run('Unstaged all', () => api!.gitUnstage(activeProjectId!, files.filter((file) => file.staged).map((file) => file.path), activeWorktreeId))}>
+                  onClick={() => run('Unstaged all', () => api!.gitUnstage(activeProjectId!, stagedFiles.map((file) => file.path), activeWorktreeId))}>
                   Unstage all
                 </button>
               ) : null}
@@ -249,34 +321,50 @@ export function GitPanel(props: { api?: CoreApi; activeProjectId?: string; activ
                 <span>Working tree clean</span>
               </div>
             ) : null}
-            {files.map((file) => {
-              const meta = gitStatusMeta(file.status);
-              return (
-                <div className={cx('change-row', selected?.path === file.path && 'active')} key={`${file.path}-${file.index}-${file.worktree}`}
-                  onClick={() => selectFile(file)}>
-                  <span className={cx('git-badge', meta.tone)}>{meta.label}</span>
-                  <span className="change-path" title={file.path}>{file.path}</span>
-                  <span className="change-actions">
-                    <button className="ghost-sm" onClick={(event) => { event.stopPropagation(); void run(file.staged ? 'Unstaged' : 'Staged', () => (file.staged ? api!.gitUnstage(activeProjectId!, [file.path], activeWorktreeId) : api!.gitStage(activeProjectId!, [file.path], activeWorktreeId))); }}>
-                      {file.staged ? 'Unstage' : 'Stage'}
-                    </button>
-                    <button className="icon-btn xs danger" aria-label="Discard" onClick={(event) => { event.stopPropagation(); void discard(file); }}>
-                      <Undo2 size={12} />
-                    </button>
-                  </span>
-                </div>
-              );
-            })}
+            {stagedFiles.length > 0 ? renderChangeSection('Staged Changes', stagedFiles) : null}
+            {unstagedFiles.length > 0 ? renderChangeSection('Changes', unstagedFiles) : null}
           </div>
 
           {selected ? (
             <div className="diff-wrap">
-              <div className="diff-head">{selected.path}</div>
-              <pre className="diff-view">
-                {diff ? diff.split('\n').map((line, index) => (
-                  <span className={cx('diff-line', diffLineKind(line))} key={index}>{line || ' '}</span>
-                )) : <span className="muted">No diff output.</span>}
-              </pre>
+              <div className="diff-head">
+                <span className="diff-title" title={selected.path}>{selected.path}</span>
+                <span className="diff-actions">
+                  <button className={cx('icon-btn xs', sideBySide && 'active')} title="Side-by-side diff" onClick={() => setSideBySide(true)}>
+                    <Columns2 size={12} />
+                  </button>
+                  <button className={cx('icon-btn xs', !sideBySide && 'active')} title="Inline diff" onClick={() => setSideBySide(false)}>
+                    <Rows3 size={12} />
+                  </button>
+                  <button className={cx('icon-btn xs', ignoreWhitespace && 'active')} title="Ignore whitespace" onClick={() => setIgnoreWhitespace((value) => !value)}>
+                    <Pilcrow size={12} />
+                  </button>
+                  <button className="icon-btn xs" title="Previous change" onClick={() => diffRef.current?.previousChange()}>
+                    <ChevronUp size={12} />
+                  </button>
+                  <button className="icon-btn xs" title="Next change" onClick={() => diffRef.current?.nextChange()}>
+                    <ChevronDown size={12} />
+                  </button>
+                </span>
+              </div>
+              {diffLoading ? (
+                <div className="diff-empty muted">Loading diff...</div>
+              ) : diffContent && !diffContent.unsupported ? (
+                <MonacoDiffViewer
+                  ref={diffRef}
+                  original={diffContent.original}
+                  modified={diffContent.modified}
+                  originalLabel={diffContent.originalLabel}
+                  modifiedLabel={diffContent.modifiedLabel}
+                  language={diffContent.language}
+                  sideBySide={sideBySide}
+                  ignoreWhitespace={ignoreWhitespace}
+                />
+              ) : diffContent?.diff ? (
+                <pre className="diff-view">{diffContent.diff}</pre>
+              ) : (
+                <div className="diff-empty muted">No diff output.</div>
+              )}
             </div>
           ) : null}
         </div>

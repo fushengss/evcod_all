@@ -73,6 +73,9 @@ try {
   const system = await api('/api/system');
   assert(system.protocolVersion === 1, 'system protocol version is exposed');
   assert(system.capabilities?.terminal === true, 'terminal capability is enabled');
+  const runtime = await api('/api/settings/runtime');
+  assert(runtime.bind && runtime.dbPath, 'runtime settings expose bind and database path');
+  assert(runtime.capabilities?.websocketRpc === true, 'runtime settings expose capabilities');
 
   const project = await api('/api/projects', {
     method: 'POST',

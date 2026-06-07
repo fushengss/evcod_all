@@ -337,6 +337,32 @@ type FileService struct {
 	store *store.Store
 }
 
+const (
+	textPreviewLimit     int64 = 2 * 1024 * 1024
+	imagePreviewLimit    int64 = 8 * 1024 * 1024
+	diffContentTextLimit int64 = 2 * 1024 * 1024
+	unifiedDiffSoftLimit       = 1024 * 1024
+)
+
+var supportedTextExt = map[string]string{
+	".txt": "plaintext", ".md": "markdown", ".json": "json", ".js": "javascript", ".jsx": "javascript",
+	".ts": "typescript", ".tsx": "typescript", ".css": "css", ".scss": "scss", ".html": "html",
+	".xml": "xml", ".yml": "yaml", ".yaml": "yaml", ".toml": "ini", ".ini": "ini", ".csv": "csv",
+	".log": "plaintext", ".go": "go", ".rs": "rust", ".py": "python", ".java": "java",
+	".c": "c", ".cpp": "cpp", ".h": "c", ".hpp": "cpp", ".cs": "csharp", ".sh": "shell",
+	".bat": "bat", ".ps1": "powershell", ".sql": "sql",
+}
+
+var supportedTextNames = map[string]string{
+	".gitignore": "ignore", "dockerfile": "dockerfile", "makefile": "makefile", "license": "plaintext", "readme": "markdown",
+}
+
+var supportedImageExt = map[string]string{
+	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+	".webp": "image/webp", ".bmp": "image/bmp", ".svg": "image/svg+xml", ".ico": "image/x-icon",
+	".avif": "image/avif",
+}
+
 func (s *FileService) List(projectID, worktreeID, rel string) ([]domain.FileEntry, error) {
 	root, target, err := s.paths(projectID, worktreeID, rel)
 	if err != nil {
@@ -432,28 +458,53 @@ func (s *FileService) Read(projectID, worktreeID, rel string) (map[string]any, e
 	if info.IsDir() {
 		return nil, errors.New("path is a directory")
 	}
-	data, err := os.ReadFile(target)
-	if err != nil {
-		return nil, err
+	kind, language, extension := previewInfoForPath(rel)
+	result := map[string]any{
+		"path": rel, "content": "", "encoding": "none", "size": info.Size(), "previewKind": kind,
+		"language": language, "extension": extension, "binary": false, "image": false, "tooLarge": false,
 	}
-	mimeType := mime.TypeByExtension(strings.ToLower(filepath.Ext(target)))
-	isImage := strings.HasPrefix(mimeType, "image/")
-	if isImage {
+	switch kind {
+	case "image":
+		mimeType := imageMimeForPath(rel)
+		result["binary"] = true
+		result["image"] = true
+		result["mime"] = mimeType
+		if info.Size() > imagePreviewLimit {
+			result["tooLarge"] = true
+			result["reason"] = "image-too-large"
+			return result, nil
+		}
+		data, err := os.ReadFile(target)
+		if err != nil {
+			return nil, err
+		}
 		return map[string]any{
 			"path": rel, "content": base64.StdEncoding.EncodeToString(data), "encoding": "base64",
 			"size": info.Size(), "binary": true, "image": true, "mime": mimeType, "tooLarge": false,
+			"previewKind": "image", "language": language, "extension": extension,
 		}, nil
+	case "text":
+		data, tooLarge, err := readPrefix(target, textPreviewLimit)
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Contains(data, []byte{0}) || (!tooLarge && !utf8.Valid(data)) {
+			result["previewKind"] = "unsupported"
+			result["binary"] = true
+			result["reason"] = "binary"
+			return result, nil
+		}
+		if !utf8.Valid(data) {
+			data = trimValidUTF8(data)
+		}
+		result["content"] = string(data)
+		result["encoding"] = "utf8"
+		result["tooLarge"] = tooLarge
+		return result, nil
+	default:
+		result["reason"] = "unsupported-file-type"
+		return result, nil
 	}
-	if !utf8.Valid(data) || bytes.Contains(data, []byte{0}) {
-		return map[string]any{
-			"path": rel, "content": "", "encoding": "none", "size": info.Size(),
-			"binary": true, "image": false, "tooLarge": false,
-		}, nil
-	}
-	return map[string]any{
-		"path": rel, "content": string(data), "encoding": "utf8", "size": info.Size(),
-		"binary": false, "image": false, "tooLarge": false,
-	}, nil
 }
 
 func (s *FileService) Write(projectID, worktreeID, rel, content string) error {
@@ -578,7 +629,12 @@ func (s *GitService) Status(projectID, worktreeID string) (domain.GitStatus, err
 			parts := strings.Split(path, " -> ")
 			path = parts[len(parts)-1]
 		}
-		status.Files = append(status.Files, domain.GitFileStatus{Path: path, Index: idx, Worktree: wt, Status: statusLabel(idx, wt), Staged: idx != " " && idx != "?"})
+		if idx != " " && idx != "?" {
+			status.Files = append(status.Files, domain.GitFileStatus{Path: path, Index: idx, Worktree: " ", Status: statusLabel(idx, " "), Staged: true})
+		}
+		if wt != " " || idx == "?" {
+			status.Files = append(status.Files, domain.GitFileStatus{Path: path, Index: idx, Worktree: wt, Status: statusLabel(" ", wt), Staged: false})
+		}
 	}
 	return status, nil
 }
@@ -596,6 +652,54 @@ func (s *GitService) Diff(projectID, worktreeID, path string, staged bool) (stri
 		args = append(args, "--", path)
 	}
 	return runGit(root, args...)
+}
+
+func (s *GitService) DiffContent(projectID, worktreeID, path string, staged bool) (map[string]any, error) {
+	root, err := projectRoot(s.store, projectID, worktreeID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("path is required")
+	}
+	if _, err := safeJoin(root, path); err != nil {
+		return nil, err
+	}
+	diff, _ := s.Diff(projectID, worktreeID, path, staged)
+	if len(diff) > unifiedDiffSoftLimit {
+		diff = diff[:unifiedDiffSoftLimit] + "\n... diff truncated ..."
+	}
+	status := gitStatusForPath(root, path)
+	kind, language, extension := previewInfoForPath(path)
+	result := map[string]any{
+		"path": path, "staged": staged, "status": status.status, "original": "", "modified": "",
+		"originalLabel": diffOriginalLabel(path, staged), "modifiedLabel": diffModifiedLabel(path, staged),
+		"language": language, "extension": extension, "binary": false, "unsupported": false, "diff": diff,
+	}
+	if kind != "text" {
+		result["unsupported"] = true
+		result["binary"] = kind == "image"
+		result["reason"] = "unsupported-file-type"
+		return result, nil
+	}
+	original, originalReason, err := gitDiffSideText(root, path, staged, true, status)
+	if err != nil {
+		return nil, err
+	}
+	modified, modifiedReason, err := gitDiffSideText(root, path, staged, false, status)
+	if err != nil {
+		return nil, err
+	}
+	reason := firstNonEmpty(originalReason, modifiedReason)
+	if reason != "" {
+		result["unsupported"] = true
+		result["binary"] = reason == "binary"
+		result["reason"] = reason
+		return result, nil
+	}
+	result["original"] = original
+	result["modified"] = modified
+	return result, nil
 }
 
 func (s *GitService) Branches(projectID, worktreeID string) ([]domain.GitBranch, error) {
@@ -1449,6 +1553,163 @@ func gitStatusMap(root string) map[string]string {
 		}
 	}
 	return out
+}
+
+type gitPathStatus struct {
+	index    string
+	worktree string
+	status   string
+}
+
+func gitStatusForPath(root, path string) gitPathStatus {
+	output, err := runGit(root, "status", "--porcelain=v1", "--untracked-files=all", "--", path)
+	if err != nil {
+		return gitPathStatus{index: " ", worktree: " ", status: "modified"}
+	}
+	for _, line := range strings.Split(output, "\n") {
+		if len(line) < 4 || strings.HasPrefix(line, "## ") {
+			continue
+		}
+		idx, wt := string(line[0]), string(line[1])
+		itemPath := strings.TrimSpace(line[3:])
+		if strings.Contains(itemPath, " -> ") {
+			parts := strings.Split(itemPath, " -> ")
+			itemPath = parts[len(parts)-1]
+		}
+		if itemPath == path {
+			return gitPathStatus{index: idx, worktree: wt, status: statusLabel(idx, wt)}
+		}
+	}
+	return gitPathStatus{index: " ", worktree: " ", status: "modified"}
+}
+
+func previewInfoForPath(path string) (kind, language, extension string) {
+	extension = strings.ToLower(filepath.Ext(path))
+	name := strings.ToLower(filepath.Base(path))
+	if _, ok := supportedImageExt[extension]; ok {
+		return "image", "", extension
+	}
+	if language, ok := supportedTextNames[name]; ok {
+		return "text", language, extension
+	}
+	if language, ok := supportedTextExt[extension]; ok {
+		return "text", language, extension
+	}
+	return "unsupported", "", extension
+}
+
+func imageMimeForPath(path string) string {
+	ext := strings.ToLower(filepath.Ext(path))
+	if value := supportedImageExt[ext]; value != "" {
+		return value
+	}
+	if value := mime.TypeByExtension(ext); value != "" {
+		return value
+	}
+	return "application/octet-stream"
+}
+
+func readPrefix(path string, limit int64) ([]byte, bool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, false, err
+	}
+	tooLarge := int64(len(data)) > limit
+	if tooLarge {
+		data = data[:limit]
+	}
+	return data, tooLarge, nil
+}
+
+func trimValidUTF8(data []byte) []byte {
+	for len(data) > 0 && !utf8.Valid(data) {
+		data = data[:len(data)-1]
+	}
+	return data
+}
+
+func gitDiffSideText(root, path string, staged, original bool, status gitPathStatus) (string, string, error) {
+	if staged {
+		if original {
+			if status.index == "A" || status.index == "?" {
+				return "", "", nil
+			}
+			return gitBlobText(root, "HEAD:"+path)
+		}
+		if status.index == "D" {
+			return "", "", nil
+		}
+		return gitBlobText(root, ":"+path)
+	}
+	if original {
+		if status.index == "?" {
+			return "", "", nil
+		}
+		return gitBlobText(root, ":"+path)
+	}
+	if status.worktree == "D" {
+		return "", "", nil
+	}
+	return worktreeText(root, path)
+}
+
+func gitBlobText(root, spec string) (string, string, error) {
+	output, err := runGit(root, "show", spec)
+	if err != nil {
+		return "", "", err
+	}
+	return textFromBytes([]byte(output), diffContentTextLimit)
+}
+
+func worktreeText(root, path string) (string, string, error) {
+	target, err := safeJoin(root, path)
+	if err != nil {
+		return "", "", err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", "", nil
+		}
+		return "", "", err
+	}
+	if info.Size() > diffContentTextLimit {
+		return "", "too-large", nil
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		return "", "", err
+	}
+	return textFromBytes(data, diffContentTextLimit)
+}
+
+func textFromBytes(data []byte, limit int64) (string, string, error) {
+	if int64(len(data)) > limit {
+		return "", "too-large", nil
+	}
+	if bytes.Contains(data, []byte{0}) || !utf8.Valid(data) {
+		return "", "binary", nil
+	}
+	return string(data), "", nil
+}
+
+func diffOriginalLabel(path string, staged bool) string {
+	if staged {
+		return "HEAD/" + path
+	}
+	return "Index/" + path
+}
+
+func diffModifiedLabel(path string, staged bool) string {
+	if staged {
+		return "Index/" + path
+	}
+	return "Working Tree/" + path
 }
 
 func parseBranchLine(line string) (string, int, int) {

@@ -3,6 +3,38 @@ export type CoreConnection = {
   alias: string;
   endpoint: string;
   apiKey: string;
+  autoConnect?: boolean;
+  defaultProjectPath?: string;
+  defaultAgentType?: string;
+  defaultOpenCodeModel?: string;
+  terminalRows?: number;
+  terminalCols?: number;
+  notes?: string;
+};
+
+export type FrontendSettings = {
+  terminalFontFamily: string;
+  terminalFontSize: number;
+  terminalLineHeight: number;
+  terminalScrollback: number;
+  terminalRows: number;
+  terminalCols: number;
+  showChatControls: boolean;
+  defaultAgentType: string;
+  defaultOpenCodeModel: string;
+};
+
+export type CoreRuntimeSettings = {
+  name: string;
+  version: string;
+  protocolVersion: number;
+  platform: string;
+  bind: string;
+  dbPath: string;
+  defaultShell: string;
+  defaultStatePath: string;
+  capabilities: Record<string, boolean>;
+  environment: Record<string, boolean>;
 };
 
 export type Project = {
@@ -83,6 +115,10 @@ export type FileReadResult = {
   image?: boolean;
   mime?: string;
   tooLarge?: boolean;
+  previewKind?: 'text' | 'image' | 'unsupported';
+  language?: string;
+  extension?: string;
+  reason?: string;
 };
 
 export type FileSearchHit = {
@@ -143,6 +179,22 @@ export type GitStatus = {
   ahead: number;
   behind: number;
   files: GitFileStatus[];
+};
+
+export type GitDiffContent = {
+  path: string;
+  staged: boolean;
+  status: string;
+  original: string;
+  modified: string;
+  originalLabel: string;
+  modifiedLabel: string;
+  language?: string;
+  extension?: string;
+  binary: boolean;
+  unsupported: boolean;
+  reason?: string;
+  diff: string;
 };
 
 export type GitBranch = {

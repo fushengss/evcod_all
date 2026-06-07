@@ -11,21 +11,24 @@ export function PaneTabs(props: {
   activePaneId?: string;
   paneViews: Record<string, PaneViewState>;
   globalMode: AppMode;
+  showChatControls: boolean;
   onActivate: (id: string) => void;
   onSetMode: (paneId: string, mode: AppMode) => void;
   onNew: () => void;
   onClose: (pane: TerminalPane) => void;
   onClear?: () => void;
 }) {
-  const activeMode = props.activePaneId
-    ? props.paneViews[props.activePaneId]?.mode ?? props.globalMode
-    : props.globalMode;
+  const activeMode = props.showChatControls
+    ? props.activePaneId
+      ? props.paneViews[props.activePaneId]?.mode ?? props.globalMode
+      : props.globalMode
+    : 'terminal';
 
   return (
     <div className="pane-strip">
       <div className="tabbar-scroll">
         {props.panes.map((pane) => {
-          const mode = props.paneViews[pane.id]?.mode ?? props.globalMode;
+          const mode = props.showChatControls ? props.paneViews[pane.id]?.mode ?? props.globalMode : 'terminal';
           const isChat = mode === 'conversation';
           const selected = pane.id === props.activePaneId;
           return (
@@ -35,17 +38,19 @@ export function PaneTabs(props: {
                 {isChat ? <MessageSquare size={13} /> : <TerminalSquare size={13} />}
                 <span className="term-tab-title">{pane.title}</span>
               </button>
-              <button
-                className="term-tab-mode"
-                title={isChat ? 'Show as terminal' : 'Show as chat'}
-                aria-label={isChat ? `Show ${pane.title} as terminal` : `Show ${pane.title} as chat`}
-                onClick={() => {
-                  props.onActivate(pane.id);
-                  props.onSetMode(pane.id, isChat ? 'terminal' : 'conversation');
-                }}
-              >
-                {isChat ? <TerminalSquare size={12} /> : <MessageSquare size={12} />}
-              </button>
+              {props.showChatControls ? (
+                <button
+                  className="term-tab-mode"
+                  title={isChat ? 'Show as terminal' : 'Show as chat'}
+                  aria-label={isChat ? `Show ${pane.title} as terminal` : `Show ${pane.title} as chat`}
+                  onClick={() => {
+                    props.onActivate(pane.id);
+                    props.onSetMode(pane.id, isChat ? 'terminal' : 'conversation');
+                  }}
+                >
+                  {isChat ? <TerminalSquare size={12} /> : <MessageSquare size={12} />}
+                </button>
+              ) : null}
               <button className="term-tab-x" aria-label={`Close ${pane.title}`} onClick={() => props.onClose(pane)}>
                 <X size={11} />
               </button>

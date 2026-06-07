@@ -2,6 +2,7 @@ import type {
   AgentSession,
   ChatMessage,
   CoreConnection,
+  CoreRuntimeSettings,
   Conversation,
   DirectoryListing,
   FileEntry,
@@ -9,6 +10,7 @@ import type {
   FileSearchHit,
   GitBranch,
   GitCommit,
+  GitDiffContent,
   GitStashEntry,
   GitStatus,
   Project,
@@ -48,6 +50,10 @@ export class CoreApi {
 
   system() {
     return this.request<Record<string, unknown>>('/api/system');
+  }
+
+  runtimeSettings() {
+    return this.request<CoreRuntimeSettings>('/api/settings/runtime');
   }
 
   listProjects() {
@@ -190,6 +196,12 @@ export class CoreApi {
     return this.request<{ path?: string; staged: boolean; diff: string }>(`/api/git/diff?${params}`);
   }
 
+  gitDiffContent(projectId: string, path: string, staged = false, worktreeId?: string) {
+    const params = new URLSearchParams({ projectId, path, staged: String(staged) });
+    if (worktreeId) params.set('worktreeId', worktreeId);
+    return this.request<GitDiffContent>(`/api/git/diff-content?${params}`);
+  }
+
   gitBranches(projectId: string, worktreeId?: string) {
     const params = new URLSearchParams({ projectId });
     if (worktreeId) params.set('worktreeId', worktreeId);
@@ -282,7 +294,7 @@ export class CoreApi {
     return this.request<TerminalPane[]>('/api/terminal/panes');
   }
 
-  createPane(projectId?: string, rows = 30, cols = 100) {
+  createPane(projectId?: string, rows?: number, cols?: number) {
     return this.request<TerminalPane>('/api/terminal/panes', {
       method: 'POST',
       body: JSON.stringify({ projectId, rows, cols }),

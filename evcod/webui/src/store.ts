@@ -1,8 +1,9 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { CoreConnection } from './types';
+import type { CoreConnection, FrontendSettings } from './types';
 
 export type AppMode = 'terminal' | 'conversation';
+export type AppView = 'workspace' | 'settings';
 type RightPanelTab = 'files' | 'git' | 'events';
 
 export type PaneViewState = {
@@ -13,19 +14,22 @@ export type PaneViewState = {
 type AppStore = {
   connections: CoreConnection[];
   activeCoreId?: string;
+  activeView: AppView;
   activeProjectId?: string;
   activePaneId?: string;
   activeConversationId?: string;
   mode: AppMode;
   paneViews: Record<string, PaneViewState>;
+  frontendSettings: FrontendSettings;
   railExpanded: boolean;
   rightPanel: RightPanelTab;
   rightPanelWidth: number;
   rightPanelCollapsed: boolean;
-  addConnection: (connection: Omit<CoreConnection, 'id'>) => void;
+  addConnection: (connection: Omit<CoreConnection, 'id'>) => string;
   updateConnection: (id: string, patch: Partial<Omit<CoreConnection, 'id'>>) => void;
   removeConnection: (id: string) => void;
   setActiveCore: (id: string) => void;
+  setActiveView: (view: AppView) => void;
   setActiveProject: (id?: string) => void;
   setActivePane: (id?: string) => void;
   setActiveConversation: (id?: string) => void;
@@ -37,6 +41,8 @@ type AppStore = {
   setRightPanel: (tab: RightPanelTab) => void;
   setRightPanelWidth: (width: number) => void;
   setRightPanelCollapsed: (value: boolean) => void;
+  updateFrontendSettings: (patch: Partial<FrontendSettings>) => void;
+  resetFrontendSettings: () => void;
 };
 
 const defaultCore: CoreConnection = {
@@ -44,6 +50,19 @@ const defaultCore: CoreConnection = {
   alias: 'Local core',
   endpoint: 'http://127.0.0.1:10065',
   apiKey: '',
+  autoConnect: true,
+};
+
+export const DEFAULT_FRONTEND_SETTINGS: FrontendSettings = {
+  terminalFontFamily: 'Maple Mono NF CN, Hack Nerd Font Mono, Cascadia Code, Cascadia Mono, Consolas, monospace',
+  terminalFontSize: 13,
+  terminalLineHeight: 1.2,
+  terminalScrollback: 5000,
+  terminalRows: 30,
+  terminalCols: 100,
+  showChatControls: true,
+  defaultAgentType: 'claude',
+  defaultOpenCodeModel: 'opencode/big-pickle',
 };
 
 export const RIGHT_PANEL_MIN = 280;
@@ -54,20 +73,24 @@ export const useAppStore = create<AppStore>()(
     (set) => ({
       connections: [defaultCore],
       activeCoreId: 'local',
+      activeView: 'workspace',
       mode: 'terminal',
       paneViews: {},
+      frontendSettings: DEFAULT_FRONTEND_SETTINGS,
       railExpanded: true,
       rightPanel: 'files',
       rightPanelWidth: 348,
       rightPanelCollapsed: false,
-      addConnection: (connection) =>
+      addConnection: (connection) => {
+        const id = crypto.randomUUID();
         set((state) => {
-          const id = crypto.randomUUID();
           return {
             connections: [...state.connections, { id, ...connection }],
             activeCoreId: id,
           };
-        }),
+        });
+        return id;
+      },
       updateConnection: (id, patch) =>
         set((state) => ({
           connections: state.connections.map((core) => (core.id === id ? { ...core, ...patch } : core)),
@@ -81,6 +104,7 @@ export const useAppStore = create<AppStore>()(
           };
         }),
       setActiveCore: (id) => set({ activeCoreId: id, activePaneId: undefined, activeConversationId: undefined }),
+      setActiveView: (view) => set({ activeView: view }),
       setActiveProject: (id) => set({ activeProjectId: id, activePaneId: undefined }),
       setActivePane: (id) =>
         set((state) => {
@@ -110,8 +134,9 @@ export const useAppStore = create<AppStore>()(
         }),
       setMode: (mode) =>
         set((state) => {
-          if (!state.activePaneId) return { mode };
+          if (!state.activePaneId) return { activeView: 'workspace', mode };
           return {
+            activeView: 'workspace',
             mode,
             paneViews: {
               ...state.paneViews,
@@ -124,6 +149,7 @@ export const useAppStore = create<AppStore>()(
         }),
       setPaneMode: (paneId, mode) =>
         set((state) => ({
+          activeView: 'workspace',
           mode: state.activePaneId === paneId ? mode : state.mode,
           paneViews: {
             ...state.paneViews,
@@ -154,7 +180,39 @@ export const useAppStore = create<AppStore>()(
       setRightPanelWidth: (width) =>
         set({ rightPanelWidth: Math.min(RIGHT_PANEL_MAX, Math.max(RIGHT_PANEL_MIN, Math.round(width))) }),
       setRightPanelCollapsed: (value) => set({ rightPanelCollapsed: value }),
+      updateFrontendSettings: (patch) =>
+        set((state) => ({
+          frontendSettings: { ...state.frontendSettings, ...sanitizeFrontendSettings(patch) },
+        })),
+      resetFrontendSettings: () => set({ frontendSettings: DEFAULT_FRONTEND_SETTINGS }),
     }),
-    { name: 'evcod-webui' },
+    {
+      name: 'evcod-webui',
+      merge: (persisted, current) => {
+        const state = typeof persisted === 'object' && persisted !== null ? (persisted as Partial<AppStore>) : {};
+        return {
+          ...current,
+          ...state,
+          activeView: state.activeView ?? current.activeView,
+          frontendSettings: { ...current.frontendSettings, ...(state.frontendSettings ?? {}) },
+        };
+      },
+    },
   ),
 );
+
+function sanitizeFrontendSettings(patch: Partial<FrontendSettings>): Partial<FrontendSettings> {
+  return {
+    ...patch,
+    ...(patch.terminalFontSize !== undefined ? { terminalFontSize: clampNumber(patch.terminalFontSize, 10, 24) } : {}),
+    ...(patch.terminalLineHeight !== undefined ? { terminalLineHeight: clampNumber(patch.terminalLineHeight, 1, 1.8) } : {}),
+    ...(patch.terminalScrollback !== undefined ? { terminalScrollback: clampNumber(patch.terminalScrollback, 500, 50000) } : {}),
+    ...(patch.terminalRows !== undefined ? { terminalRows: clampNumber(patch.terminalRows, 10, 80) } : {}),
+    ...(patch.terminalCols !== undefined ? { terminalCols: clampNumber(patch.terminalCols, 40, 240) } : {}),
+  };
+}
+
+function clampNumber(value: number, min: number, max: number) {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, Math.round(value * 100) / 100));
+}

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { CoreApi } from '../api';
 import { cx, diffLineKind, formatTime } from '../lib';
+import { useAppStore } from '../store';
 import { toast, toastError } from '../feedback';
 import { Markdown } from '../markdown';
 import { compactJson, isThinkingMessage, parseThinking, parseTool, parseUsage } from '../messageParts';
@@ -47,8 +48,13 @@ export function ConversationView(props: {
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [session, setSession] = useState<AgentSession | undefined>();
-  const [agentType, setAgentType] = useState('claude');
-  const [model, setModel] = useState(OPENCODE_MODELS[0]);
+  const frontendSettings = useAppStore((state) => state.frontendSettings);
+  const activeCore = useAppStore((state) => {
+    const activeCoreId = state.activeCoreId;
+    return state.connections.find((core) => core.id === activeCoreId) ?? state.connections[0];
+  });
+  const [agentType, setAgentType] = useState(activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType);
+  const [model, setModel] = useState(activeCore?.defaultOpenCodeModel ?? frontendSettings.defaultOpenCodeModel);
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -69,6 +75,7 @@ export function ConversationView(props: {
         const next = sessions[0];
         setSession(next);
         if (next?.agentType) setAgentType(next.agentType);
+        else setAgentType(activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType);
       })
       .catch((error) => {
         if (active) toastError(error, 'Could not load conversation');
@@ -76,7 +83,14 @@ export function ConversationView(props: {
     return () => {
       active = false;
     };
-  }, [props.api, props.conversationId]);
+  }, [activeCore?.defaultAgentType, frontendSettings.defaultAgentType, props.api, props.conversationId]);
+
+  useEffect(() => {
+    if (!session) {
+      setAgentType(activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType);
+      setModel(activeCore?.defaultOpenCodeModel ?? frontendSettings.defaultOpenCodeModel);
+    }
+  }, [activeCore?.defaultAgentType, activeCore?.defaultOpenCodeModel, frontendSettings.defaultAgentType, frontendSettings.defaultOpenCodeModel, session]);
 
   useEffect(() => {
     for (const event of props.events.slice(-80)) {
@@ -139,7 +153,11 @@ export function ConversationView(props: {
       if (!conversationId) return undefined;
       let paneId = props.activePaneId;
       if (!paneId) {
-        const pane = await props.api.createPane(props.projectId);
+        const pane = await props.api.createPane(
+          props.projectId,
+          activeCore?.terminalRows ?? frontendSettings.terminalRows,
+          activeCore?.terminalCols ?? frontendSettings.terminalCols,
+        );
         paneId = pane.id;
         props.onPane(pane.id);
       }

@@ -28,7 +28,9 @@ export function Sidebar(props: {
   activeConversationId?: string;
   projects: Project[];
   conversations: Conversation[];
+  showChatControls: boolean;
   onCore: (id: string) => void;
+  onSettings: () => void;
   onToggleRail: () => void;
   onProject: (id?: string) => void;
   onConversation: (id: string) => void;
@@ -207,6 +209,7 @@ export function Sidebar(props: {
             </div>
           </section>
 
+          {props.showChatControls ? (
           <section className="side-section">
             <div className="side-heading">
               <MessageSquare size={14} /> Sessions
@@ -231,6 +234,7 @@ export function Sidebar(props: {
               ))}
             </div>
           </section>
+          ) : null}
         </div>
       ) : null}
 
@@ -239,11 +243,13 @@ export function Sidebar(props: {
           <TerminalSquare size={16} />
           <span className="rail-label">Terminal</span>
         </button>
-        <button className="rail-button" title="Chat" onClick={() => useAppStore.getState().setMode('conversation')}>
-          <Bot size={16} />
-          <span className="rail-label">Chat</span>
-        </button>
-        <button className="rail-button" title="Settings" onClick={() => toast('Settings', 'info', 'Connection and layout settings live in the rail above.')}>
+        {props.showChatControls ? (
+          <button className="rail-button" title="Chat" onClick={() => useAppStore.getState().setMode('conversation')}>
+            <Bot size={16} />
+            <span className="rail-label">Chat</span>
+          </button>
+        ) : null}
+        <button className="rail-button" title="Settings" onClick={props.onSettings}>
           <Settings size={16} />
           <span className="rail-label">Settings</span>
         </button>

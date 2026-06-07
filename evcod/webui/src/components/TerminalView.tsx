@@ -4,6 +4,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import { CoreApi } from '../api';
 import { base64ToBytes } from '../lib';
+import { useAppStore } from '../store';
 import type { RpcEvent, TerminalPane } from '../types';
 
 const TERMINAL_THEME = {
@@ -39,6 +40,7 @@ export function TerminalView(props: {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const lastSeqRef = useRef(0);
+  const terminalSettings = useAppStore((state) => state.frontendSettings);
 
   const activePane = props.panes.find((pane) => pane.id === props.paneId);
   const hasPane = Boolean(props.paneId && activePane);
@@ -47,11 +49,11 @@ export function TerminalView(props: {
     if (!hostRef.current || !props.paneId) return;
     const terminal = new Terminal({
       cursorBlink: true,
-      fontFamily: 'Maple Mono NF CN, Hack Nerd Font Mono, Cascadia Code, Cascadia Mono, Consolas, monospace',
-      fontSize: 13,
-      lineHeight: 1.2,
+      fontFamily: terminalSettings.terminalFontFamily,
+      fontSize: terminalSettings.terminalFontSize,
+      lineHeight: terminalSettings.terminalLineHeight,
       letterSpacing: 0,
-      scrollback: 5000,
+      scrollback: terminalSettings.terminalScrollback,
       theme: TERMINAL_THEME,
     });
     const fit = new FitAddon();
@@ -107,7 +109,14 @@ export function TerminalView(props: {
       terminal.dispose();
       terminalRef.current = null;
     };
-  }, [props.api, props.paneId]);
+  }, [
+    props.api,
+    props.paneId,
+    terminalSettings.terminalFontFamily,
+    terminalSettings.terminalFontSize,
+    terminalSettings.terminalLineHeight,
+    terminalSettings.terminalScrollback,
+  ]);
 
   useEffect(() => {
     const terminal = terminalRef.current;

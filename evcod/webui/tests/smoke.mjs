@@ -34,6 +34,15 @@ await page.goto(webBase, { waitUntil: 'domcontentloaded' });
 await page.getByText('Remote Terminal').waitFor({ timeout: 10_000 });
 await page.getByText('E2E Project').first().waitFor({ timeout: 10_000 });
 await page.getByText(/Live stream connected|Connected/).first().waitFor({ timeout: 10_000 });
+await page.getByRole('button', { name: /Settings/i }).click();
+await page.getByText('Control surface for frontend and every core.').waitFor({ timeout: 10_000 });
+await page.getByLabel('Show Chat buttons and conversation entry points globally').uncheck();
+await page.getByRole('button', { name: /Workspace/i }).click();
+await page.getByText('Remote Terminal').waitFor({ timeout: 10_000 });
+const visibleChatButtons = await page.getByRole('button', { name: /^Chat$/ }).count();
+if (visibleChatButtons !== 0) {
+  throw new Error(`Chat buttons should be hidden when the global switch is off; found ${visibleChatButtons}`);
+}
 const panesBeforeCreate = await fetch(`${coreBase}/api/terminal/panes`, {
   headers: { authorization: `Bearer ${apiKey}` },
 }).then((response) => response.json());

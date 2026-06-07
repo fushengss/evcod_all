@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
-import { ChevronLeft, ChevronRight, MessageSquare, PanelRightClose, PanelRightOpen, Plus, RefreshCw, TerminalSquare } from 'lucide-react';
+import { ChevronLeft, ChevronRight, MessageSquare, PanelRightClose, PanelRightOpen, Plus, RefreshCw, Settings, TerminalSquare } from 'lucide-react';
 import { CoreApi } from './api';
 import { useAppStore } from './store';
 import { cx } from './lib';
@@ -10,6 +10,7 @@ import { PaneTabs } from './components/PaneTabs';
 import { TerminalView } from './components/TerminalView';
 import { ConversationView } from './components/ConversationView';
 import { RightPanel } from './components/RightPanel';
+import { SettingsPage } from './components/SettingsPage';
 import type { Conversation, Project, RpcEvent, TerminalPane, Worktree, WorkspaceTab } from './types';
 
 type Health = 'idle' | 'ok' | 'warn' | 'error';
@@ -18,16 +19,19 @@ function App() {
   const {
     connections,
     activeCoreId,
+    activeView,
     activeProjectId,
     activePaneId,
     activeConversationId,
     mode,
     paneViews,
+    frontendSettings,
     railExpanded,
     rightPanel,
     rightPanelWidth,
     rightPanelCollapsed,
     setActiveCore,
+    setActiveView,
     setActiveProject,
     setActivePane,
     setActiveConversation,
@@ -55,11 +59,15 @@ function App() {
   const [resizing, setResizing] = useState(false);
   const terminalClearRef = useRef<(() => void) | null>(null);
 
+  const showChatControls = frontendSettings.showChatControls;
   const activePaneView = activePaneId ? paneViews[activePaneId] : undefined;
-  const activeMode = activePaneId ? activePaneView?.mode ?? mode : mode;
+  const activeMode = showChatControls ? (activePaneId ? activePaneView?.mode ?? mode : mode) : 'terminal';
   const paneConversationId = activePaneId ? activePaneView?.conversationId : undefined;
   const activeViewConversationId = activePaneId ? paneConversationId : activeConversationId;
   const projectPanes = activeProjectId ? panes.filter((pane) => pane.projectId === activeProjectId) : panes;
+  const isSettings = activeView === 'settings';
+  const defaultRows = activeCore?.terminalRows ?? frontendSettings.terminalRows;
+  const defaultCols = activeCore?.terminalCols ?? frontendSettings.terminalCols;
 
   const refresh = useCallback(async () => {
     if (!api) {
@@ -211,11 +219,13 @@ function App() {
   };
 
   const switchMode = (nextMode: 'terminal' | 'conversation') => {
+    if (nextMode === 'conversation' && !showChatControls) return;
     if (activePaneId) setPaneMode(activePaneId, nextMode);
     else setMode(nextMode);
   };
 
   async function openConversation(id: string) {
+    if (!showChatControls) return;
     if (!api) {
       setActiveConversation(id);
       setMode('conversation');
@@ -242,6 +252,7 @@ function App() {
   }
 
   async function onNewChat() {
+    if (!showChatControls) return;
     if (!api) {
       toast('Connect a core first', 'error');
       return;
@@ -249,7 +260,7 @@ function App() {
     try {
       let paneId = activePaneId;
       if (!paneId) {
-        const pane = await api.createPane(activeProjectId);
+        const pane = await api.createPane(activeProjectId, defaultRows, defaultCols);
         paneId = pane.id;
         setActivePane(pane.id);
       }
@@ -281,7 +292,7 @@ function App() {
       return;
     }
     try {
-      const pane = await api.createPane(activeProjectId);
+      const pane = await api.createPane(activeProjectId, defaultRows, defaultCols);
       setActivePane(pane.id);
       setPaneMode(pane.id, 'terminal');
       await refresh();
@@ -337,7 +348,7 @@ function App() {
 
   return (
     <main
-      className={cx('samuxy-shell', railExpanded && 'rail-expanded', resizing && 'resizing', rightPanelCollapsed && 'panel-collapsed')}
+      className={cx('samuxy-shell', railExpanded && 'rail-expanded', resizing && 'resizing', rightPanelCollapsed && 'panel-collapsed', isSettings && 'settings-view')}
       style={{ '--right-width': `${rightPanelWidth}px` } as CSSProperties}
     >
       <Sidebar
@@ -348,9 +359,12 @@ function App() {
         activeConversationId={activeViewConversationId}
         projects={projects}
         conversations={conversations}
+        showChatControls={showChatControls}
         onCore={setActiveCore}
+        onSettings={() => setActiveView('settings')}
         onToggleRail={() => setRailExpanded(!railExpanded)}
         onProject={(id) => {
+          setActiveView('workspace');
           setActiveProject(id);
           setActiveWorktreeId(undefined);
         }}
@@ -372,43 +386,65 @@ function App() {
           </div>
           <div className="window-title">
             <span className={cx('health-dot', health)} title={status} />
-            <strong>{activeProject?.name ?? 'evcod'}</strong>
-            <span className="mode-label">{activeMode === 'terminal' ? 'Remote Terminal' : 'Conversation'}</span>
-            <span className="title-path">{activePath}</span>
+            <strong>{isSettings ? 'Settings' : activeProject?.name ?? 'evcod'}</strong>
+            <span className="mode-label">{isSettings ? 'Configuration' : activeMode === 'terminal' ? 'Remote Terminal' : 'Conversation'}</span>
+            <span className="title-path">{isSettings ? activeCore?.endpoint ?? 'No core selected' : activePath}</span>
           </div>
           <div className="title-actions">
-            <div className="mode-toggle">
-              <button className={cx(activeMode === 'terminal' && 'selected')} onClick={() => switchMode('terminal')}>
-                <TerminalSquare size={15} /> Terminal
+            {isSettings ? (
+              <button className="ghost-sm" onClick={() => setActiveView('workspace')}>
+                <TerminalSquare size={13} /> Workspace
               </button>
-              <button className={cx(activeMode === 'conversation' && 'selected')} onClick={() => switchMode('conversation')}>
-                <MessageSquare size={15} /> Chat
-              </button>
-            </div>
+            ) : (
+              <div className="mode-toggle">
+                <button className={cx(activeMode === 'terminal' && 'selected')} onClick={() => switchMode('terminal')}>
+                  <TerminalSquare size={15} /> Terminal
+                </button>
+                {showChatControls ? (
+                  <button className={cx(activeMode === 'conversation' && 'selected')} onClick={() => switchMode('conversation')}>
+                    <MessageSquare size={15} /> Chat
+                  </button>
+                ) : null}
+              </div>
+            )}
             <button className="ghost-icon" onClick={() => refresh()} title="Sync">
               <RefreshCw size={15} />
             </button>
-            <button
-              className="ghost-icon"
-              onClick={() => setRightPanelCollapsed(!rightPanelCollapsed)}
-              title={rightPanelCollapsed ? 'Show panel' : 'Hide panel'}
-            >
-              {rightPanelCollapsed ? <PanelRightOpen size={15} /> : <PanelRightClose size={15} />}
-            </button>
+            {isSettings ? (
+              <button className="ghost-icon active" title="Settings">
+                <Settings size={15} />
+              </button>
+            ) : (
+              <button
+                className="ghost-icon"
+                onClick={() => setRightPanelCollapsed(!rightPanelCollapsed)}
+                title={rightPanelCollapsed ? 'Show panel' : 'Hide panel'}
+              >
+                {rightPanelCollapsed ? <PanelRightOpen size={15} /> : <PanelRightClose size={15} />}
+              </button>
+            )}
           </div>
         </header>
 
-        <WorkspaceStrip
-          api={api}
-          projectId={activeProjectId}
-          projectPath={activeProject?.path}
-          worktrees={worktrees}
-          activeWorktreeId={activeWorktreeId}
-          tabs={workspaceTabs}
-          onWorktree={onWorktree}
-          onActivateTab={onActivateTab}
-          onRefresh={refresh}
-        />
+        {isSettings ? (
+          <div className="settings-strip">
+            <span>Frontend</span>
+            <span>Core connections</span>
+            <span>Runtime inspection</span>
+          </div>
+        ) : (
+          <WorkspaceStrip
+            api={api}
+            projectId={activeProjectId}
+            projectPath={activeProject?.path}
+            worktrees={worktrees}
+            activeWorktreeId={activeWorktreeId}
+            tabs={workspaceTabs}
+            onWorktree={onWorktree}
+            onActivateTab={onActivateTab}
+            onRefresh={refresh}
+          />
+        )}
 
         <div className="statusline">
           <span className="status-text">
@@ -416,11 +452,16 @@ function App() {
             {status}
           </span>
           <span className="status-meta">
-            {activeWorktree?.branch ? <span className="status-branch">{activeWorktree.branch}</span> : null}
+            {!isSettings && activeWorktree?.branch ? <span className="status-branch">{activeWorktree.branch}</span> : null}
             <span>{activeCore?.alias ?? 'No core'}</span>
           </span>
         </div>
 
+        {isSettings ? (
+          <div className="content-row settings-content-row">
+            <SettingsPage api={api} activeCoreId={activeCoreId} onCore={setActiveCore} onRefresh={refresh} />
+          </div>
+        ) : (
         <div className="content-row">
           <section className="workspace-area" aria-label="Workspace">
             <PaneTabs
@@ -428,6 +469,7 @@ function App() {
               activePaneId={activePaneId}
               paneViews={paneViews}
               globalMode={mode}
+              showChatControls={showChatControls}
               onActivate={setActivePane}
               onSetMode={setPaneMode}
               onNew={newPane}
@@ -446,10 +488,20 @@ function App() {
                     clearRef={terminalClearRef}
                     onNewPane={newPane}
                   />
-                ) : (
+                ) : showChatControls ? (
                   conversationNode
+                ) : (
+                  <TerminalView
+                    api={api}
+                    projectId={activeProjectId}
+                    paneId={activePaneId}
+                    panes={projectPanes}
+                    events={events}
+                    clearRef={terminalClearRef}
+                    onNewPane={newPane}
+                  />
                 )
-              ) : activeViewConversationId ? (
+              ) : showChatControls && activeViewConversationId ? (
                 conversationNode
               ) : (
                 <div className="workspace-empty">
@@ -460,9 +512,11 @@ function App() {
                       <button className="primary-action inline" onClick={newPane}>
                         <Plus size={14} /> Create terminal
                       </button>
-                      <button className="ghost-sm" onClick={onNewChat}>
-                        <MessageSquare size={14} /> New chat
-                      </button>
+                      {showChatControls ? (
+                        <button className="ghost-sm" onClick={onNewChat}>
+                          <MessageSquare size={14} /> New chat
+                        </button>
+                      ) : null}
                     </div>
                   </div>
                 </div>
@@ -485,6 +539,7 @@ function App() {
             </>
           ) : null}
         </div>
+        )}
       </section>
       <FeedbackHost />
     </main>

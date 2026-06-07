@@ -47,7 +47,7 @@ func (a *App) Serve(ctx context.Context) error {
 	_ = os.Setenv("EVCOD_API_KEY", key)
 	server := &http.Server{
 		Addr:              a.cfg.Bind,
-		Handler:           api.NewRouter(a.services),
+		Handler:           api.NewRouter(a.services, a.cfg),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errCh := make(chan error, 1)

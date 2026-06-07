@@ -23,6 +23,7 @@ import { basename, cx, formatBytes, gitStatusMeta, parentPath } from '../lib';
 import { confirmDialog, toast, toastError } from '../feedback';
 import { Markdown } from '../markdown';
 import type { FileEntry, FileReadResult, FileSearchHit } from '../types';
+import { MonacoTextEditor } from './MonacoEditors';
 
 type Row = { entry: FileEntry; depth: number };
 
@@ -144,9 +145,9 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
       const result = await api.readFile(activeProjectId, entry.path, activeWorktreeId);
       setSelectedPath(entry.path);
       setPreview(result);
-      setContent(result.binary ? '' : result.content);
+      setContent(result.previewKind === 'text' ? result.content : '');
       setDirty(false);
-      setShowRendered(entry.path.toLowerCase().endsWith('.md') && !result.binary);
+      setShowRendered(result.previewKind === 'text' && result.language === 'markdown');
     } catch (error) {
       toastError(error, 'Could not read file');
     }
@@ -199,7 +200,7 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
     if (!api || !activeProjectId) return;
     const ok = await confirmDialog({
       title: `Delete ${entry.isDir ? 'folder' : 'file'}?`,
-      message: `“${entry.path}” will be permanently deleted from disk.`,
+      message: `"${entry.path}" will be permanently deleted from disk.`,
       confirmLabel: 'Delete',
       danger: true,
     });
@@ -236,7 +237,7 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
       if (selectedPath === entry.path) setSelectedPath(to);
       await reloadTree();
       await props.onRefresh();
-      toast('Renamed', 'success', `${entry.name} → ${trimmed}`);
+      toast('Renamed', 'success', `${entry.name} -> ${trimmed}`);
     } catch (error) {
       toastError(error, 'Could not rename');
     }
@@ -269,6 +270,10 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
     };
     return build(rootEntries, 0);
   }, [rootEntries, childrenByDir, expanded]);
+
+  const isTextPreview = preview?.previewKind === 'text';
+  const isImagePreview = preview?.previewKind === 'image';
+  const isMarkdownPreview = isTextPreview && preview?.language === 'markdown';
 
   if (!activeProjectId) {
     return (
@@ -388,12 +393,12 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
         <div className="editor-panel">
           <div className="editor-head">
             <span className="editor-path" title={selectedPath}>
-              {preview.image ? <ImageIcon size={13} /> : <FileText size={13} />}
+              {isImagePreview ? <ImageIcon size={13} /> : <FileText size={13} />}
               {selectedPath}
-              {dirty ? <em className="dirty-dot" title="Unsaved changes">●</em> : null}
+              {dirty ? <em className="dirty-dot" title="Unsaved changes">*</em> : null}
             </span>
             <div className="editor-actions">
-              {selectedPath.toLowerCase().endsWith('.md') && !preview.binary ? (
+              {isMarkdownPreview ? (
                 <button className="icon-btn" onClick={() => setShowRendered((value) => !value)} title={showRendered ? 'Edit source' : 'Preview'}>
                   {showRendered ? <Pencil size={13} /> : <Eye size={13} />}
                 </button>
@@ -409,17 +414,17 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
             </div>
           </div>
           <div className="editor-body">
-            {preview.image && !preview.tooLarge ? (
+            {isImagePreview && !preview.tooLarge ? (
               <div className="image-preview">
                 <img src={`data:${preview.mime};base64,${preview.content}`} alt={selectedPath} />
                 <small className="muted">{formatBytes(preview.size)}</small>
               </div>
-            ) : preview.binary ? (
+            ) : preview.previewKind === 'unsupported' || preview.binary ? (
               <div className="empty-state small">
-                {preview.image ? <ImageIcon size={22} /> : <FileIcon size={22} />}
-                <span>{preview.image ? 'Image too large to preview' : 'Binary file'} · {formatBytes(preview.size)}</span>
+                {isImagePreview ? <ImageIcon size={22} /> : <FileIcon size={22} />}
+                <span>{isImagePreview ? 'Image too large to preview' : 'Preview is not available for this file type'} - {formatBytes(preview.size)}</span>
                 <small className="muted">
-                  {preview.image ? 'Inline preview is limited to images under 8 MB.' : 'Preview is not available for this file type.'}
+                  {preview.reason === 'binary' ? 'Binary content is not shown.' : 'Only supported text/code and image files can be previewed.'}
                 </small>
               </div>
             ) : showRendered ? (
@@ -427,29 +432,25 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
                 <Markdown source={content} />
               </div>
             ) : (
-              <textarea
-                className="code-editor"
+              <MonacoTextEditor
                 value={content}
-                spellCheck={false}
+                language={preview.language}
                 readOnly={preview.tooLarge}
-                onChange={(event) => {
+                onChange={(value) => {
                   if (preview.tooLarge) return;
-                  setContent(event.target.value);
+                  setContent(value);
                   setDirty(true);
                 }}
-                onKeyDown={(event) => {
-                  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
-                    event.preventDefault();
-                    if (!preview.tooLarge) void save();
-                  }
+                onSave={() => {
+                  if (!preview.tooLarge) void save();
                 }}
               />
             )}
           </div>
-          {!preview.binary ? (
+          {isTextPreview ? (
             <div className="editor-foot">
               {preview.tooLarge ? (
-                <small className="warn">Large file — opened read-only (first 2&nbsp;MB shown).</small>
+                <small className="warn">Large file - opened read-only (first 2 MB shown).</small>
               ) : (
                 <>
                   <span className="muted tiny">{formatBytes(preview.size)}</span>

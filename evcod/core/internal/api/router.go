@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
 	"github.com/gorilla/websocket"
 
+	"evcod/core/internal/config"
 	"evcod/core/internal/domain"
 	"evcod/core/internal/events"
 	"evcod/core/internal/services"
@@ -16,13 +18,15 @@ import (
 
 type Router struct {
 	services *services.Services
+	cfg      config.Config
 	mux      *http.ServeMux
 	upgrader websocket.Upgrader
 }
 
-func NewRouter(services *services.Services) http.Handler {
+func NewRouter(services *services.Services, cfg config.Config) http.Handler {
 	r := &Router{
 		services: services,
+		cfg:      cfg,
 		mux:      http.NewServeMux(),
 		upgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
 	}
@@ -45,6 +49,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 func (r *Router) routes() {
 	r.mux.HandleFunc("/api/system", r.system)
+	r.mux.HandleFunc("/api/settings/runtime", r.runtimeSettings)
 	r.mux.HandleFunc("/api/projects", r.projects)
 	r.mux.HandleFunc("/api/projects/", r.projectByID)
 	r.mux.HandleFunc("/api/worktrees", r.worktrees)
@@ -63,6 +68,7 @@ func (r *Router) routes() {
 	r.mux.HandleFunc("/api/files/delete", r.fileDelete)
 	r.mux.HandleFunc("/api/git/status", r.gitStatus)
 	r.mux.HandleFunc("/api/git/diff", r.gitDiff)
+	r.mux.HandleFunc("/api/git/diff-content", r.gitDiffContent)
 	r.mux.HandleFunc("/api/git/log", r.gitLog)
 	r.mux.HandleFunc("/api/git/branches", r.gitBranches)
 	r.mux.HandleFunc("/api/git/checkout", r.gitCheckout)
@@ -93,6 +99,15 @@ func (r *Router) authorized(req *http.Request) bool {
 	return r.services.Keys.CheckAPIKey(token)
 }
 
+func (r *Router) capabilities() map[string]bool {
+	return map[string]bool{
+		"terminal": true, "files": true, "fileManagement": true, "filePreview": true,
+		"projects": true, "worktrees": true, "workspaceTabs": true, "git": true,
+		"gitHistory": true, "gitBranching": true, "gitStash": true, "conversations": true,
+		"websocketRpc": true, "websocketRelay": true,
+	}
+}
+
 func (r *Router) system(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodGet {
 		methodNotAllowed(w)
@@ -104,11 +119,30 @@ func (r *Router) system(w http.ResponseWriter, req *http.Request) {
 		"protocolVersion": 1,
 		"platform":        r.services.Runtime.Name(),
 		"defaultBind":     "127.0.0.1:4865",
-		"capabilities": map[string]bool{
-			"terminal": true, "files": true, "fileManagement": true, "filePreview": true,
-			"projects": true, "worktrees": true, "workspaceTabs": true, "git": true,
-			"gitHistory": true, "gitBranching": true, "gitStash": true, "conversations": true,
-			"websocketRpc": true, "websocketRelay": true,
+		"capabilities":    r.capabilities(),
+	})
+}
+
+func (r *Router) runtimeSettings(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"name":             "evcod-core-go",
+		"version":          "0.1.0",
+		"protocolVersion":  1,
+		"platform":         r.services.Runtime.Name(),
+		"bind":             r.cfg.Bind,
+		"dbPath":           r.cfg.DBPath,
+		"defaultShell":     r.services.Runtime.DefaultShell(),
+		"defaultStatePath": r.services.Runtime.DefaultStatePath(),
+		"capabilities":     r.capabilities(),
+		"environment": map[string]bool{
+			"EVCOD_BIND":     envPresent("EVCOD_BIND"),
+			"EVCOD_DB":       envPresent("EVCOD_DB"),
+			"EVCOD_CORE_URL": envPresent("EVCOD_CORE_URL"),
+			"EVCOD_API_KEY":  envPresent("EVCOD_API_KEY"),
 		},
 	})
 }
@@ -294,6 +328,13 @@ func (r *Router) gitDiff(w http.ResponseWriter, req *http.Request) {
 	staged := q.Get("staged") == "true"
 	diff, err := r.services.Git.Diff(q.Get("projectId"), q.Get("worktreeId"), q.Get("path"), staged)
 	writeResult(w, map[string]any{"path": q.Get("path"), "staged": staged, "diff": diff}, err)
+}
+
+func (r *Router) gitDiffContent(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	staged := q.Get("staged") == "true"
+	result, err := r.services.Git.DiffContent(q.Get("projectId"), q.Get("worktreeId"), q.Get("path"), staged)
+	writeResult(w, result, err)
 }
 
 func (r *Router) gitBranches(w http.ResponseWriter, req *http.Request) {
@@ -795,4 +836,8 @@ func enableCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "authorization, content-type")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+}
+
+func envPresent(key string) bool {
+	return strings.TrimSpace(os.Getenv(key)) != ""
 }
