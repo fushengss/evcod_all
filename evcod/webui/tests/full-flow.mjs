@@ -11,9 +11,12 @@ const keyPath = new URL('../../.tmp/e2e-key.txt', import.meta.url);
 const apiKey = (process.env.EVCOD_API_KEY ?? (await readFile(keyPath, 'utf8'))).trim();
 const coreBase = process.env.EVCOD_CORE_URL ?? 'http://127.0.0.1:10065';
 const webBase = process.env.EVCOD_WEB_URL ?? 'http://127.0.0.1:10066';
-const projectRoot = resolve(fileURLToPath(new URL(`../../.tmp/full-flow-project-${Date.now()}`, import.meta.url)));
+const runId = Date.now();
+const projectRoot = resolve(fileURLToPath(new URL(`../../.tmp/full-flow-project-${runId}`, import.meta.url)));
+const projectName = `Full Flow Browser Project ${runId}`;
 let browser;
 let paneId;
+let projectId;
 
 await mkdir(projectRoot, { recursive: true });
 await writeFile(resolve(projectRoot, 'README.md'), '# Full Flow\n', 'utf8');
@@ -52,13 +55,17 @@ try {
 
   await page.goto(webBase, { waitUntil: 'domcontentloaded' });
   await page.locator('.samuxy-shell').waitFor();
-  await page.getByPlaceholder('Project name').fill('Full Flow Browser Project');
+  await page.getByPlaceholder('Project name').fill(projectName);
   await page.getByRole('button', { name: 'Browse', exact: true }).click();
   const picker = page.locator('.directory-picker');
   await picker.waitFor();
   await page.waitForFunction(() => !document.querySelector('.directory-picker .spin'));
   const pickerInput = picker.locator('input');
-  await pickerInput.fill(projectRoot);
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await pickerInput.fill(projectRoot);
+    await page.waitForTimeout(150);
+    if ((await pickerInput.inputValue()) === projectRoot) break;
+  }
   await expect(pickerInput).toHaveValue(projectRoot);
   await picker.getByRole('button', { name: /Open/i }).click();
   await expect(pickerInput).toHaveValue(projectRoot);
@@ -66,13 +73,14 @@ try {
   await picker.getByRole('button', { name: /Select Folder/i }).click();
   await picker.waitFor({ state: 'detached' });
   await page.getByRole('button', { name: /Add project/i }).last().click();
-  await page.getByText('Full Flow Browser Project').first().waitFor();
+  await page.getByText(projectName).first().waitFor();
 
   const projects = await fetch(`${coreBase}/api/projects`, {
     headers: { authorization: `Bearer ${apiKey}` },
   }).then((response) => response.json());
-  const project = projects.find((item) => item.name === 'Full Flow Browser Project' && item.path === projectRoot);
+  const project = projects.find((item) => item.name === projectName && item.path === projectRoot);
   if (!project) throw new Error('Project was not added through browser folder picker');
+  projectId = project.id;
 
   await fetch(`${coreBase}/api/files/mkdir`, {
     method: 'POST',
@@ -110,7 +118,7 @@ try {
     body: JSON.stringify({ projectId: project.id, message: 'full flow commit' }),
   });
 
-  await page.getByText('Full Flow Browser Project').first().click();
+  await page.getByText(projectName).first().click();
   const panesBefore = await fetch(`${coreBase}/api/terminal/panes`, {
     headers: { authorization: `Bearer ${apiKey}` },
   }).then((response) => response.json());
@@ -159,6 +167,12 @@ try {
 } finally {
   if (paneId) {
     await fetch(`${coreBase}/api/terminal/panes/${paneId}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${apiKey}` },
+    }).catch(() => {});
+  }
+  if (projectId) {
+    await fetch(`${coreBase}/api/projects/${projectId}`, {
       method: 'DELETE',
       headers: { authorization: `Bearer ${apiKey}` },
     }).catch(() => {});

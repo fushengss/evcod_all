@@ -1,10 +1,29 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
 
 const keyPath = new URL('../../.tmp/e2e-key.txt', import.meta.url);
 const apiKey = (process.env.EVCOD_API_KEY ?? (await readFile(keyPath, 'utf8'))).trim();
 const coreBase = process.env.EVCOD_CORE_URL ?? 'http://127.0.0.1:10065';
 const webBase = process.env.EVCOD_WEB_URL ?? 'http://127.0.0.1:10066';
+const root = resolve(fileURLToPath(new URL(`../../.tmp/smoke-${Date.now()}`, import.meta.url)));
+
+async function api(path, init = {}) {
+  const response = await fetch(`${coreBase}${path}`, {
+    ...init,
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      'content-type': 'application/json',
+      ...(init.headers ?? {}),
+    },
+  });
+  if (!response.ok) throw new Error(`${path} -> ${response.status} ${await response.text()}`);
+  return response.status === 204 ? null : response.json();
+}
+
+await mkdir(root, { recursive: true });
+const project = await api('/api/projects', { method: 'POST', body: JSON.stringify({ name: 'Smoke Project', path: root }) });
 
 const browser = await chromium.launch({ channel: 'chrome', headless: true });
 const page = await browser.newPage({ viewport: { width: 1440, height: 920 } });
@@ -31,14 +50,15 @@ await page.addInitScript(({ key, endpoint }) => {
 }, { key: apiKey, endpoint: coreBase });
 
 await page.goto(webBase, { waitUntil: 'domcontentloaded' });
-await page.getByText('Remote Terminal').waitFor({ timeout: 10_000 });
-await page.getByText('E2E Project').first().waitFor({ timeout: 10_000 });
+await page.locator('.samuxy-shell').waitFor({ timeout: 10_000 });
+await page.getByText(project.name).first().click();
+await page.getByText(/Remote Terminal|No panes open yet|Create terminal/).first().waitFor({ timeout: 10_000 });
 await page.getByText(/Live stream connected|Connected/).first().waitFor({ timeout: 10_000 });
 await page.getByRole('button', { name: /Settings/i }).click();
 await page.getByText('Control surface for frontend and every core.').waitFor({ timeout: 10_000 });
 await page.getByLabel('Show Chat buttons and conversation entry points globally').uncheck();
 await page.getByRole('button', { name: /Workspace/i }).click();
-await page.getByText('Remote Terminal').waitFor({ timeout: 10_000 });
+await page.getByText(/Remote Terminal|No panes open yet|Create terminal/).first().waitFor({ timeout: 10_000 });
 const visibleChatButtons = await page.getByRole('button', { name: /^Chat$/ }).count();
 if (visibleChatButtons !== 0) {
   throw new Error(`Chat buttons should be hidden when the global switch is off; found ${visibleChatButtons}`);
@@ -90,5 +110,7 @@ await Promise.all(
     }).catch(() => undefined),
   ),
 );
+await api(`/api/projects/${project.id}`, { method: 'DELETE' }).catch(() => undefined);
+await rm(root, { recursive: true, force: true }).catch(() => undefined);
 
 console.log('webui smoke ok');
