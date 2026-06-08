@@ -135,7 +135,7 @@ test('discovers a new transcript, mirrors messages, and completes pending turn',
   await controller.stop();
 });
 
-for (const agentType of ['claude', 'codex']) {
+for (const agentType of ['claude', 'codex', 'qwen']) {
   test(`mirrors ${agentType} native TUI user prompts without duplicating web echoes`, async () => {
     const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
     const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
@@ -327,6 +327,12 @@ function transcriptRecords(agentType, userContent, assistantContent, suffix) {
       JSON.stringify({ type: 'user', uuid: `user-${suffix}`, message: { role: 'user', content: userContent } }),
       JSON.stringify({ type: 'assistant', uuid: `assistant-${suffix}`, message: { content: [{ type: 'text', text: assistantContent }] } }),
       JSON.stringify({ type: 'result', uuid: `result-${suffix}`, usage: { input_tokens: 1, output_tokens: 2 } }),
+    ];
+  }
+  if (agentType === 'qwen') {
+    return [
+      JSON.stringify({ type: 'user', uuid: `user-${suffix}`, message: { role: 'user', parts: [{ text: userContent }] } }),
+      JSON.stringify({ type: 'assistant', uuid: `assistant-${suffix}`, message: { role: 'model', parts: [{ text: assistantContent }] }, usageMetadata: { totalTokenCount: 3 } }),
     ];
   }
   return [

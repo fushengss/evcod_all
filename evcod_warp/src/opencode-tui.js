@@ -30,8 +30,12 @@ export class OpencodeTuiController {
     this.session = undefined;
     this.emitted = new Map(); // partKey -> { messageId, status }
     this.openByPart = new Map(); // partKey -> evcod message id (for streaming deltas)
+    this.syncedUserMessages = new Set();
+    this.pendingWebEchoes = new Map();
     this.completedMessages = new Set();
+    this.completedTurns = new Set();
     this.currentTurnId = undefined;
+    this.activeOwner = undefined;
     this.locked = false;
     this.stopped = false;
     this.scheduledTurns = new Set();
@@ -104,11 +108,12 @@ export class OpencodeTuiController {
     if (event.payload?.conversationId !== this.conversationId) return;
     if (event.event === 'turn.requested') {
       const message = event.payload.message;
-      if (message?.source === 'agent') return;
+      const source = String(event.payload.source ?? message?.source ?? 'web');
+      if (message?.source === 'agent' || source === 'agent' || source === 'terminal') return;
       const turnId = String(event.payload.turnId ?? message?.turnId ?? '');
       if (this.scheduledTurns.has(turnId)) return;
       this.scheduledTurns.add(turnId);
-      await this.promptFromChat(String(message?.content ?? ''), turnId, String(event.payload.source ?? 'web'));
+      await this.promptFromChat(String(message?.content ?? ''), turnId, source);
     } else if (event.event === 'agent.cancel.requested') {
       if (this.sessionId) await this.server.abort(this.sessionId);
     }
@@ -120,9 +125,11 @@ export class OpencodeTuiController {
     if (!prompt.trim() || this.stopped) return;
     const owner = source === 'terminal' ? 'terminal' : 'web';
     this.currentTurnId = turnId || undefined;
+    this.activeOwner = owner;
     try {
       this.session = await this.core.acquireLock(this.session.id, owner, turnId);
       this.locked = true;
+      if (owner !== 'terminal') this.#trackPendingWebEcho(prompt);
       await this.server.sendMessage(this.sessionId, prompt, this.model);
       await this.#drainUntilComplete();
       await this.core.completeTurn(this.conversationId, turnId, 'completed');
@@ -134,6 +141,7 @@ export class OpencodeTuiController {
     } finally {
       this.locked = false;
       this.currentTurnId = undefined;
+      this.activeOwner = undefined;
     }
   }
 
@@ -165,12 +173,14 @@ export class OpencodeTuiController {
   // driving from the TUI (not via a chat prompt). Runs for the controller's life.
   async runMirror() {
     while (!this.stopped) {
-      if (!this.locked) {
-        const messages = await this.server.listMessages(this.sessionId).catch(() => undefined);
-        if (messages) await this.#syncMessages(messages);
-      }
+      if (!this.locked) await this.syncOnce();
       await delay(POLL_INTERVAL_MS * 2);
     }
+  }
+
+  async syncOnce() {
+    const messages = await this.server?.listMessages(this.sessionId).catch(() => undefined);
+    if (messages) await this.#syncMessages(messages);
   }
 
   async #syncMessages(messages) {
@@ -178,7 +188,10 @@ export class OpencodeTuiController {
     for (const raw of messages) {
       const info = raw.info ?? raw;
       const { messageId, role, parts } = normalizeOpencodeMessage(raw);
-      if (role === 'user') continue; // the web chat already shows the user's prompt
+      if (role === 'user') {
+        await this.#syncUserMessage(messageId, parts);
+        continue;
+      }
       const messageComplete = Boolean(info.time?.completed);
       for (const part of parts) {
         await this.#syncPart(part, messageComplete);
@@ -187,9 +200,36 @@ export class OpencodeTuiController {
         this.completedMessages.add(messageId);
         await this.#emitUsage(`${messageId}:usage`, info.tokens);
       }
+      if (messageComplete && this.activeOwner === 'terminal') {
+        await this.#completeActiveTurn('completed');
+      }
       latestComplete = messageComplete;
     }
     return latestComplete;
+  }
+
+  async #syncUserMessage(messageId, parts) {
+    if (!messageId || this.syncedUserMessages.has(messageId)) return;
+    const content = parts
+      .filter((part) => part.kind === 'text')
+      .map((part) => part.text)
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+    this.syncedUserMessages.add(messageId);
+    if (!content) return;
+    const normalized = normalizePrompt(content);
+    if (this.#consumePendingWebEcho(normalized)) return;
+    const result = await this.core.sendUserMessage(this.conversationId, content, 'terminal');
+    const saved = result?.messages?.[0];
+    const turnId = String(saved?.turnId ?? saved?.id ?? '');
+    if (!turnId) return;
+    this.scheduledTurns.add(turnId);
+    this.currentTurnId = turnId;
+    this.activeOwner = 'terminal';
+    if (this.session) {
+      this.session = await this.core.acquireLock(this.session.id, 'terminal', turnId).catch(() => this.session);
+    }
   }
 
   async #syncPart(part, messageComplete) {
@@ -298,8 +338,36 @@ export class OpencodeTuiController {
     });
   }
 
+  async #completeActiveTurn(status) {
+    if (!this.currentTurnId || this.completedTurns.has(this.currentTurnId)) return;
+    const turnId = this.currentTurnId;
+    const owner = this.activeOwner ?? 'web';
+    this.completedTurns.add(turnId);
+    this.currentTurnId = undefined;
+    this.activeOwner = undefined;
+    await this.core.completeTurn(this.conversationId, turnId, status).catch(() => undefined);
+    if (this.session) {
+      this.session = await this.core.releaseLock(this.session.id, owner, status === 'completed' ? 'idle' : 'error').catch(() => this.session);
+    }
+  }
+
+  #trackPendingWebEcho(prompt) {
+    const normalized = normalizePrompt(prompt);
+    if (!normalized) return;
+    this.pendingWebEchoes.set(normalized, (this.pendingWebEchoes.get(normalized) ?? 0) + 1);
+  }
+
+  #consumePendingWebEcho(normalized) {
+    const count = this.pendingWebEchoes.get(normalized) ?? 0;
+    if (count <= 0) return false;
+    if (count === 1) this.pendingWebEchoes.delete(normalized);
+    else this.pendingWebEchoes.set(normalized, count - 1);
+    return true;
+  }
+
   async stop() {
     this.stopped = true;
+    await this.#completeActiveTurn('failed').catch(() => undefined);
     if (this.sessionId) await this.server?.abort(this.sessionId).catch(() => undefined);
     if (this.tuiProc && !this.tuiProc.killed) this.tuiProc.kill();
     if (this.serverProc && !this.serverProc.killed) this.serverProc.kill();
@@ -310,6 +378,10 @@ export class OpencodeTuiController {
 function quote(value) {
   if (/^[A-Za-z0-9_./:\\-]+$/.test(value)) return value;
   return `"${value.replace(/(["\\])/g, '\\$1')}"`;
+}
+
+function normalizePrompt(value) {
+  return String(value ?? '').replace(/\r\n/g, '\n').trim();
 }
 
 // Ask the OS for an ephemeral free port by binding to 0.

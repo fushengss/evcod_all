@@ -139,6 +139,12 @@ try {
   await page.getByRole('button', { name: 'Sync' }).click();
   await page.getByRole('button', { name: /Fake pane fixture/ }).click();
   await expect(page.locator('.agent-state')).toContainText(/fake \/ idle|fake \/ running/);
+  await expect(page.getByRole('button', { name: 'Add attachment' })).toBeVisible();
+  await expect(page.getByLabel('Model')).toBeVisible();
+  await expect(page.getByLabel('Thinking effort')).toBeVisible();
+  await expect(page.getByLabel('Permission mode')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Toggle fast mode' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Toggle plan mode' })).toBeVisible();
   await page.getByRole('textbox', { name: 'Send a prompt' }).fill('pane-a-sync');
   await page.getByRole('button', { name: /^Send$/ }).click();
   await page.getByText('Fake fake received: pane-a-sync').waitFor();
@@ -149,6 +155,15 @@ try {
     undefined,
     { timeout: 15_000 },
   );
+  await api(`/api/terminal/panes/${paneA.id}/input`, {
+    method: 'POST',
+    body: JSON.stringify({ data: 'pane-a-terminal\r', encoding: 'utf8' }),
+  });
+  await page.locator('.title-actions').getByRole('button', { name: /^Chat$/ }).click();
+  await page.getByText('pane-a-terminal').waitFor();
+  await page.getByText('Fake fake received: pane-a-terminal').waitFor();
+  await expect(page.locator('.chat-user', { hasText: 'pane-a-terminal' })).toContainText('terminal');
+
   await page.locator('.term-tab-main').nth(1).click();
   await expect(page.getByText('Remote Terminal').first()).toBeVisible();
   await page.locator('.title-actions').getByRole('button', { name: /^Chat$/ }).click();

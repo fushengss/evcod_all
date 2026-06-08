@@ -6,11 +6,7 @@ import {
   ChevronRight,
   Cpu,
   ListChecks,
-  LockKeyhole,
-  Play,
-  Send,
   Sparkles,
-  Square,
   Terminal,
   User,
   Wrench,
@@ -24,6 +20,7 @@ import { chatMessagesToStreamItems } from '../chat/chatStreamAdapter';
 import { compactJson, isThinkingMessage, parseThinking, parseTool, parseUsage } from '../messageParts';
 import type { AgentSession, ChatMessage, RpcEvent } from '../types';
 import { ChatStreamView } from './chat/ChatStreamView';
+import { ComposerInput } from './chat/ComposerInput';
 
 const AGENTS = ['claude', 'opencode', 'codex', 'gemini', 'qwen'];
 // Free, no-auth opencode-hosted models so the chat works out of the box; the
@@ -58,6 +55,10 @@ export function ConversationView(props: {
   });
   const [agentType, setAgentType] = useState(activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType);
   const [model, setModel] = useState(activeCore?.defaultOpenCodeModel ?? frontendSettings.defaultOpenCodeModel);
+  const [effort, setEffort] = useState('extra-high');
+  const [permissionMode, setPermissionMode] = useState('full-access');
+  const [fastMode, setFastMode] = useState(false);
+  const [planMode, setPlanMode] = useState(false);
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -202,20 +203,21 @@ export function ConversationView(props: {
     }
   }
 
-  async function send() {
+  async function send(submittedContent?: string) {
     if (!props.api) {
       toast('Connect a core first', 'error');
-      return;
+      return false;
     }
-    if (!draft.trim() || sending || starting) return;
+    const content = (submittedContent ?? draft).trim();
+    if (!content || sending || starting) return false;
     // Default to launching via the wrapper: if no agent is bound yet, start one
     // (evcod-warp) before sending the first prompt from the chat interface.
     let activeSession = session;
     if (!activeSession) {
       activeSession = await startAgent();
-      if (!activeSession) return;
+      if (!activeSession) return false;
     }
-    if (isLockedByTerminal(activeSession)) return;
+    if (isLockedByTerminal(activeSession)) return false;
     setSending(true);
     try {
       // Use the bound session's conversation, not ensureConversation(): right
@@ -223,13 +225,14 @@ export function ConversationView(props: {
       // so re-deriving it would create a second conversation the wrapper isn't
       // bound to and the prompt would never reach the agent.
       const conversationId = activeSession.conversationId ?? (await ensureConversation());
-      if (!conversationId) return;
-      const content = draft.trim();
+      if (!conversationId) return false;
       setDraft('');
       const result = await props.api.sendMessage(conversationId, content);
       setMessages((items) => result.messages.reduce(upsertMessage, items));
+      return true;
     } catch (error) {
       toastError(error, 'Could not send message');
+      return false;
     } finally {
       setSending(false);
     }
@@ -239,45 +242,10 @@ export function ConversationView(props: {
   const locked = Boolean(session?.lockOwner);
   const composerBusy = sending || starting || lockedByTerminal;
   const statusText = session ? `${session.agentType} / ${session.status}` : 'No agent bound';
+  const agentOptions = useMemo(() => unique([agentType, ...AGENTS]), [agentType]);
 
   return (
     <div className="conversation">
-      <div className="agent-strip">
-        <div className="agent-controls">
-          <select value={agentType} onChange={(event) => setAgentType(event.target.value)} disabled={starting || locked}>
-            {AGENTS.map((agent) => (
-              <option key={agent} value={agent}>
-                {agent}
-              </option>
-            ))}
-          </select>
-          {agentType === 'opencode' ? (
-            <select className="model-select" value={model} onChange={(event) => setModel(event.target.value)} disabled={starting || locked} title="opencode model">
-              {OPENCODE_MODELS.map((name) => (
-                <option key={name} value={name}>
-                  {name.replace('opencode/', '')}
-                </option>
-              ))}
-            </select>
-          ) : null}
-          <button className="ghost-sm" onClick={startAgent} disabled={starting || locked}>
-            <Play size={13} /> {starting ? 'Starting' : session ? 'Restart' : 'Start'}
-          </button>
-          <button className="ghost-sm danger" onClick={cancelAgent} disabled={!session || !locked || cancelling}>
-            <Square size={13} /> {cancelling ? 'Cancelling' : 'Cancel'}
-          </button>
-        </div>
-        <div className="agent-state">
-          <span className={cx('agent-dot', session?.status === 'running' ? 'run' : session ? 'ok' : 'idle')} />
-          <span>{statusText}</span>
-          {session?.lockOwner ? (
-            <span className="lock-chip">
-              <LockKeyhole size={12} /> {session.lockOwner}
-            </span>
-          ) : null}
-        </div>
-      </div>
-
       <div className="messages" ref={listRef} onScroll={onMessageScroll}>
         {items.length === 0 ? (
           <div className="empty-state">
@@ -289,23 +257,33 @@ export function ConversationView(props: {
           <ChatStreamView items={items} onOpenFile={props.onOpenFile} />
         )}
       </div>
-      <div className={cx('composer', lockedByTerminal && 'locked')}>
-        <textarea
-          value={draft}
-          disabled={composerBusy}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.shiftKey) {
-              event.preventDefault();
-              void send();
-            }
-          }}
-          placeholder={lockedByTerminal ? 'Terminal turn is running' : session ? 'Send a prompt' : 'Send a prompt to launch the agent'}
-        />
-        <button onClick={send} disabled={composerBusy || !draft.trim()}>
-          <Send size={16} /> {sending ? 'Sending' : starting ? 'Starting' : 'Send'}
-        </button>
-      </div>
+      <ComposerInput
+        draft={draft}
+        onDraftChange={setDraft}
+        onSend={send}
+        onCancel={cancelAgent}
+        agentType={agentType}
+        model={model}
+        agentOptions={agentOptions}
+        modelOptions={OPENCODE_MODELS}
+        onAgentTypeChange={setAgentType}
+        onModelChange={setModel}
+        effort={effort}
+        onEffortChange={setEffort}
+        permissionMode={permissionMode}
+        onPermissionModeChange={setPermissionMode}
+        fastMode={fastMode}
+        onFastModeChange={setFastMode}
+        planMode={planMode}
+        onPlanModeChange={setPlanMode}
+        session={session}
+        statusText={statusText}
+        disabled={composerBusy}
+        lockedByTerminal={lockedByTerminal}
+        sending={sending}
+        starting={starting}
+        cancelling={cancelling}
+      />
     </div>
   );
 }
@@ -446,6 +424,10 @@ function bySeq(a: ChatMessage, b: ChatMessage) {
 
 function isLockedByTerminal(session: AgentSession) {
   return Boolean(session.lockOwner && session.lockOwner !== 'web');
+}
+
+function unique(values: string[]) {
+  return values.filter((value, index) => value && values.indexOf(value) === index);
 }
 
 function messageLabel(message: ChatMessage) {

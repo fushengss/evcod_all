@@ -220,6 +220,39 @@ export function normalizeQwenTranscriptLine(line) {
   const message = line.message ?? {};
   const parts = Array.isArray(message.parts) ? message.parts : [];
   const out = [];
+  if (line.type === 'tool_result' || parts.some((part) => part.functionResponse)) {
+    for (const part of parts) {
+      const response = part.functionResponse;
+      if (!response) continue;
+      out.push({
+        kind: 'tool_result',
+        content: stringifyContent(response.response?.output ?? response.response ?? ''),
+        status: 'completed',
+        payload: buildToolPayload({
+          toolCallId: response.id,
+          toolName: response.name,
+          output: response.response,
+          status: 'completed',
+          payload: { raw: response },
+        }),
+        key: `qwen:tool_result:${response.id ?? line.uuid ?? line.timestamp ?? ''}`,
+      });
+    }
+    return out;
+  }
+  if (line.type === 'user' || message.role === 'user') {
+    const text = parts.map((part) => part.text ?? part.content ?? '').filter(Boolean).join('\n');
+    return text.trim()
+      ? [{
+          role: 'user',
+          kind: 'text',
+          content: text,
+          status: 'completed',
+          payload: line,
+          key: `qwen:user:${line.uuid ?? line.timestamp ?? text.slice(0, 40)}`,
+        }]
+      : [];
+  }
   if (line.type === 'assistant' || message.role === 'model') {
     for (const part of parts) {
       if (part.text) {
@@ -241,26 +274,6 @@ export function normalizeQwenTranscriptLine(line) {
     }
     return out;
   }
-  if (line.type === 'tool_result') {
-    for (const part of parts) {
-      const response = part.functionResponse;
-      if (!response) continue;
-      out.push({
-        kind: 'tool_result',
-        content: stringifyContent(response.response?.output ?? response.response ?? ''),
-        status: 'completed',
-        payload: buildToolPayload({
-          toolCallId: response.id,
-          toolName: response.name,
-          output: response.response,
-          status: 'completed',
-          payload: { raw: response },
-        }),
-        key: `qwen:tool_result:${response.id ?? line.uuid ?? line.timestamp ?? ''}`,
-      });
-    }
-    return out;
-  }
   return [];
 }
 
@@ -268,7 +281,21 @@ export function normalizeQwenTranscriptLine(line) {
 // (~/.gemini/tmp/<projectSlug>/chats/session-*.json).
 export function normalizeGeminiTranscriptMessage(message) {
   if (!message || typeof message !== 'object') return [];
-  if (message.type === 'user') return [];
+  const userToolResults = geminiFunctionResponses(message);
+  if ((message.type === 'user' || message.role === 'user' || message.type === 'tool_result') && userToolResults.length > 0) return userToolResults;
+  if (message.type === 'user' || message.role === 'user') {
+    const text = geminiUserText(message);
+    return text.trim()
+      ? [{
+          role: 'user',
+          kind: 'text',
+          content: text,
+          status: 'completed',
+          payload: message,
+          key: `gemini:user:${message.id ?? message.timestamp ?? text.slice(0, 40)}`,
+        }]
+      : [];
+  }
   const out = [];
   if (message.type === 'error') {
     return [{ kind: 'error', content: String(message.content ?? message.message ?? 'gemini error'), status: 'failed', payload: message, finalizesTurn: true }];
@@ -323,6 +350,38 @@ export function normalizeGeminiTranscriptMessage(message) {
     return out;
   }
   return [];
+}
+
+function geminiFunctionResponses(message) {
+  const content = message.content;
+  if (!Array.isArray(content)) return [];
+  const out = [];
+  for (const part of content) {
+    const response = part.functionResponse;
+    if (!response) continue;
+    const output = stringifyContent(response.response?.output ?? response.response ?? '');
+    out.push({
+      kind: 'tool_result',
+      content: output,
+      status: 'completed',
+      payload: buildToolPayload({
+        toolCallId: response.id ?? response.name,
+        toolName: response.name,
+        output: response.response ?? output,
+        status: 'completed',
+        payload: { raw: response },
+      }),
+      key: `gemini:tool_result:${response.id ?? response.name ?? message.id ?? ''}`,
+    });
+  }
+  return out;
+}
+
+function geminiUserText(message) {
+  const content = message.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((part) => part.text ?? part.content ?? '').filter(Boolean).join('\n');
 }
 
 // Transcript lines are already final, so streamed text/reasoning is complete.

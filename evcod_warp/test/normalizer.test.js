@@ -134,6 +134,15 @@ test('normalizes Codex rollout transcript records', () => {
 });
 
 test('normalizes Qwen transcript records', () => {
+  const user = normalizeQwenTranscriptLine({
+    type: 'user',
+    uuid: 'u1',
+    message: { role: 'user', parts: [{ text: 'typed in qwen tui' }] },
+  });
+  assert.equal(user[0].role, 'user');
+  assert.equal(user[0].kind, 'text');
+  assert.equal(user[0].content, 'typed in qwen tui');
+
   const messages = normalizeQwenTranscriptLine({
     type: 'assistant',
     uuid: 'a1',
@@ -159,7 +168,11 @@ test('normalizes Qwen transcript records', () => {
 });
 
 test('normalizes Gemini chat-file messages', () => {
-  assert.deepEqual(normalizeGeminiTranscriptMessage({ type: 'user', content: [{ text: 'skip me' }] }), []);
+  const user = normalizeGeminiTranscriptMessage({ type: 'user', id: 'u1', content: [{ text: 'typed in gemini tui' }] });
+  assert.equal(user[0].role, 'user');
+  assert.equal(user[0].kind, 'text');
+  assert.equal(user[0].content, 'typed in gemini tui');
+
   const messages = normalizeGeminiTranscriptMessage({
     id: 'm1',
     type: 'gemini',
