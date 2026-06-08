@@ -21,7 +21,12 @@ export type ToolDisplay = {
 export type UsageDisplay = {
   input?: number;
   output?: number;
+  reasoning?: number;
   total?: number;
+  contextWindowMaxTokens?: number;
+  contextWindowUsedTokens?: number;
+  totalCostUsd?: number;
+  cache?: unknown;
   label: string;
   raw?: unknown;
 };
@@ -78,11 +83,31 @@ export function parseTool(message: ChatMessage): ToolDisplay {
 export function parseUsage(message: ChatMessage): UsageDisplay {
   const payload = asRecord(message.payload) ?? {};
   const update = nestedUpdate(payload) ?? payload;
-  const input = numberValue(update.inputTokens) ?? numberValue(update.input_tokens) ?? numberValue(update.prompt_tokens);
-  const output = numberValue(update.outputTokens) ?? numberValue(update.output_tokens) ?? numberValue(update.completion_tokens);
-  const total = numberValue(update.totalTokens) ?? numberValue(update.total_tokens) ?? (input !== undefined || output !== undefined ? (input ?? 0) + (output ?? 0) : undefined);
+  const input =
+    numberValue(update.inputTokens) ??
+    numberValue(update.input_tokens) ??
+    numberValue(update.prompt_tokens) ??
+    numberValue(update.promptTokenCount);
+  const output =
+    numberValue(update.outputTokens) ??
+    numberValue(update.output_tokens) ??
+    numberValue(update.completion_tokens) ??
+    numberValue(update.candidatesTokenCount);
+  const reasoning = numberValue(update.reasoningTokens) ?? numberValue(update.reasoning_tokens);
+  const total =
+    numberValue(update.totalTokens) ??
+    numberValue(update.total_tokens) ??
+    numberValue(update.totalTokenCount) ??
+    (input !== undefined || output !== undefined || reasoning !== undefined ? (input ?? 0) + (output ?? 0) + (reasoning ?? 0) : undefined);
+  const contextWindowMaxTokens = numberValue(update.contextWindowMaxTokens) ?? numberValue(update.context_window_max_tokens);
+  const contextWindowUsedTokens =
+    numberValue(update.contextWindowUsedTokens) ??
+    numberValue(update.context_window_used_tokens) ??
+    numberValue(update.contextTokens) ??
+    numberValue(update.context_tokens);
+  const totalCostUsd = numberValue(update.totalCostUsd) ?? numberValue(update.total_cost_usd) ?? numberValue(update.costUsd) ?? numberValue(update.cost_usd);
   const label = total !== undefined ? `${total} tokens` : 'Usage';
-  return { input, output, total, label, raw: message.payload };
+  return { input, output, reasoning, total, contextWindowMaxTokens, contextWindowUsedTokens, totalCostUsd, cache: update.cache, label, raw: message.payload };
 }
 
 export function compactJson(value: unknown): string {

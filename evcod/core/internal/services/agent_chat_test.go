@@ -36,7 +36,7 @@ func TestChatSendPersistsUserOnlyAndRequestsTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result, err := svc.Chat.Send(conversation.ID, "hello", "web")
+	result, err := svc.Chat.Send(conversation.ID, "hello", "web", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +64,37 @@ func TestChatSendPersistsUserOnlyAndRequestsTurn(t *testing.T) {
 				t.Fatalf("unexpected source in turn.requested: %#v", event.Payload["source"])
 			}
 		}
+	}
+}
+
+func TestChatSendPublishesAgentContentFromPayload(t *testing.T) {
+	svc, ch := newTestServices(t)
+	conversation, err := svc.Chat.CreateConversation("", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := svc.Chat.Send(conversation.ID, "visible text", "web", map[string]any{
+		"agentContent": "hidden mode prompt",
+		"modes":        map[string]any{"fastMode": true, "planMode": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := result["messages"].([]domain.ChatMessage)
+	if messages[0].Content != "visible text" || messages[0].Payload["agentContent"] != "hidden mode prompt" {
+		t.Fatalf("unexpected persisted message: %+v", messages[0])
+	}
+
+	for {
+		event := nextEvent(t, ch)
+		if event.Event != "turn.requested" {
+			continue
+		}
+		if event.Payload["agentContent"] != "hidden mode prompt" {
+			t.Fatalf("expected hidden agent content in event, got %#v", event.Payload)
+		}
+		return
 	}
 }
 

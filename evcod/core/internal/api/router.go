@@ -601,11 +601,15 @@ func (r *Router) conversationByID(w http.ResponseWriter, req *http.Request) {
 	case req.Method == http.MethodGet && action == "messages":
 		writeJSON(w, r.services.Chat.Messages(id))
 	case req.Method == http.MethodPost && action == "messages":
-		var body struct{ Content, Source string }
+		var body struct {
+			Content string         `json:"content"`
+			Source  string         `json:"source"`
+			Payload map[string]any `json:"payload"`
+		}
 		if !decode(w, req, &body) {
 			return
 		}
-		result, err := r.services.Chat.Send(id, body.Content, body.Source)
+		result, err := r.services.Chat.Send(id, body.Content, body.Source, body.Payload)
 		writeResult(w, result, err)
 	case req.Method == http.MethodPost && action == "agent" && len(parts) == 3 && parts[2] == "messages":
 		var body struct {

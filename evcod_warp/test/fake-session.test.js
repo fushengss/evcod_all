@@ -101,3 +101,58 @@ test('controller ignores relay echo for terminal-origin turns', async () => {
 
   assert.equal(prompts, 1);
 });
+
+test('controller injects hidden agentContent for web-origin turns', async () => {
+  const prompts = [];
+  const core = {
+    async createConversation() {
+      return { id: 'c1' };
+    },
+    async bindSession() {
+      return { id: 's1', conversationId: 'c1', lockVersion: 0 };
+    },
+    async acquireLock() {
+      return { id: 's1', conversationId: 'c1', lockVersion: 1 };
+    },
+    async createAgentMessage(conversationId, message) {
+      return { id: 'm1', conversationId, ...message };
+    },
+    async appendDelta() {
+      return {};
+    },
+    async completeTurn() {
+      return {};
+    },
+    async releaseLock() {
+      return { id: 's1', conversationId: 'c1', lockVersion: 2 };
+    },
+    close() {},
+  };
+  const backend = {
+    async initialize(context) {
+      this.context = context;
+    },
+    async newSession() {},
+    async prompt(input) {
+      prompts.push(input.prompt);
+      await this.context.emit({ kind: 'text', content: 'ok', status: 'completed' });
+    },
+    async cancelPrompt() {},
+    async disconnect() {},
+  };
+  const controller = new SessionController({ core, backend, agentType: 'fake' });
+  await controller.start();
+  await controller.handleEvent({
+    type: 'event',
+    event: 'turn.requested',
+    payload: {
+      conversationId: 'c1',
+      turnId: 't2',
+      source: 'web',
+      agentContent: 'hidden mode prompt',
+      message: { content: 'visible prompt', source: 'web', payload: { agentContent: 'hidden mode prompt' } },
+    },
+  });
+
+  assert.deepEqual(prompts, ['hidden mode prompt']);
+});

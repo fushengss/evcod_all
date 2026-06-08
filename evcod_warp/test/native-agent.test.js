@@ -139,10 +139,16 @@ test('discovers a new transcript, mirrors messages, and completes pending turn',
   relayHandler({
     type: 'event',
     event: 'turn.requested',
-    payload: { conversationId: 'conversation-1', turnId: 'turn-2', source: 'web', message: { content: 'second', source: 'web' } },
+    payload: {
+      conversationId: 'conversation-1',
+      turnId: 'turn-2',
+      source: 'web',
+      agentContent: 'hidden second',
+      message: { content: 'second', source: 'web', payload: { agentContent: 'hidden second' } },
+    },
   });
   await new Promise((resolveWait) => setTimeout(resolveWait, 0));
-  assert(calls.some((call) => call[0] === 'inputPane' && call[1] === 'pane-1' && call[2] === 'second\r'));
+  assert(calls.some((call) => call[0] === 'inputPane' && call[1] === 'pane-1' && call[2] === 'hidden second\r'));
 
   await controller.stop();
 });

@@ -98,7 +98,7 @@ export class OpencodeTuiController {
       const turnId = String(pending.turnId ?? pending.id ?? '');
       if (turnId && !this.scheduledTurns.has(turnId)) {
         this.scheduledTurns.add(turnId);
-        await this.promptFromChat(String(pending.content ?? ''), turnId, pending.source ?? 'web');
+        await this.promptFromChat(agentPromptFromMessage(pending), turnId, pending.source ?? 'web');
       }
     }
   }
@@ -113,7 +113,7 @@ export class OpencodeTuiController {
       const turnId = String(event.payload.turnId ?? message?.turnId ?? '');
       if (this.scheduledTurns.has(turnId)) return;
       this.scheduledTurns.add(turnId);
-      await this.promptFromChat(String(message?.content ?? ''), turnId, source);
+      await this.promptFromChat(agentPromptFromMessage(message, event.payload), turnId, source);
     } else if (event.event === 'agent.cancel.requested') {
       if (this.sessionId) await this.server.abort(this.sessionId);
     }
@@ -382,6 +382,10 @@ function quote(value) {
 
 function normalizePrompt(value) {
   return String(value ?? '').replace(/\r\n/g, '\n').trim();
+}
+
+function agentPromptFromMessage(message, payload) {
+  return String(payload?.agentContent ?? message?.payload?.agentContent ?? message?.content ?? '');
 }
 
 // Ask the OS for an ephemeral free port by binding to 0.

@@ -1102,11 +1102,17 @@ func (s *ChatService) Messages(conversationID string) []domain.ChatMessage {
 	return s.store.Messages(conversationID)
 }
 
-func (s *ChatService) Send(conversationID, content, source string) (map[string]any, error) {
+func (s *ChatService) Send(conversationID, content, source string, payload map[string]any) (map[string]any, error) {
 	if _, ok := s.store.Conversation(conversationID); !ok {
 		return nil, errors.New("conversation not found")
 	}
 	source = firstNonEmpty(source, "web")
+	agentContent := ""
+	if payload != nil {
+		if value, ok := payload["agentContent"].(string); ok && strings.TrimSpace(value) != "" {
+			agentContent = value
+		}
+	}
 	now := store.Now()
 	turnID := store.ID()
 	user := domain.ChatMessage{
@@ -1119,6 +1125,7 @@ func (s *ChatService) Send(conversationID, content, source string) (map[string]a
 		TurnID:         turnID,
 		Source:         source,
 		Status:         "completed",
+		Payload:        payload,
 	}
 	messages, err := s.store.AddMessages(user)
 	if err != nil {
@@ -1126,7 +1133,11 @@ func (s *ChatService) Send(conversationID, content, source string) (map[string]a
 	}
 	user = messages[0]
 	s.events.Publish("message.stream", map[string]any{"conversationId": conversationID, "message": user, "timestamp": store.Now()})
-	s.events.Publish("turn.requested", map[string]any{"conversationId": conversationID, "turnId": turnID, "message": user, "source": source, "timestamp": store.Now()})
+	eventPayload := map[string]any{"conversationId": conversationID, "turnId": turnID, "message": user, "source": source, "timestamp": store.Now()}
+	if agentContent != "" {
+		eventPayload["agentContent"] = agentContent
+	}
+	s.events.Publish("turn.requested", eventPayload)
 	return map[string]any{"messages": messages}, nil
 }
 

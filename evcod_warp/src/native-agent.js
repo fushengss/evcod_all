@@ -136,7 +136,7 @@ export class NativeAgentController {
       if (message.source === 'agent' || message.source === 'terminal') continue;
       const turnId = String(message.turnId ?? message.id ?? '');
       if (!turnId) continue;
-      const injected = this.enqueuePrompt(String(message.content ?? ''), turnId, message.source ?? 'web');
+      const injected = this.enqueuePrompt(agentPromptFromMessage(message), turnId, message.source ?? 'web');
       firstInjected ??= injected;
     }
     await (firstInjected ?? Promise.resolve());
@@ -150,7 +150,7 @@ export class NativeAgentController {
       const source = String(event.payload.source ?? message?.source ?? 'web');
       if (message?.source === 'agent' || source === 'agent' || source === 'terminal') return;
       const turnId = String(event.payload.turnId ?? message?.turnId ?? '');
-      await this.enqueuePrompt(String(message?.content ?? ''), turnId, source);
+      await this.enqueuePrompt(agentPromptFromMessage(message, event.payload), turnId, source);
     } else if (event.event === 'agent.cancel.requested') {
       await this.#completeActiveTurn('failed').catch(() => undefined);
     }
@@ -568,6 +568,10 @@ function messageKey(message) {
 
 function normalizePrompt(value) {
   return String(value ?? '').replace(/\r\n/g, '\n').trim();
+}
+
+function agentPromptFromMessage(message, payload) {
+  return String(payload?.agentContent ?? message?.payload?.agentContent ?? message?.content ?? '');
 }
 
 function terminalSubmit(value) {

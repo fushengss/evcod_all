@@ -339,10 +339,10 @@ export class CoreApi {
     return this.request<ChatMessage[]>(`/api/conversations/${conversationId}/messages`);
   }
 
-  sendMessage(conversationId: string, content: string) {
+  sendMessage(conversationId: string, content: string, options: { source?: string; payload?: Record<string, unknown> } = {}) {
     return this.request<{ messages: ChatMessage[] }>(`/api/conversations/${conversationId}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, source: options.source, payload: options.payload }),
     });
   }
 

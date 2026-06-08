@@ -53,7 +53,7 @@ export class SessionController {
       const message = event.payload.message;
       if (message?.source === 'agent') return;
       const turnId = String(event.payload.turnId ?? message?.turnId ?? randomUUID());
-      await this.enqueuePrompt(String(message?.content ?? ''), turnId, String(event.payload.source ?? message?.source ?? 'web'));
+      await this.enqueuePrompt(agentPromptFromMessage(message, event.payload), turnId, String(event.payload.source ?? message?.source ?? 'web'));
     } else if (event.event === 'agent.cancel.requested') {
       await this.backend.cancelPrompt();
       this.currentAbort?.abort();
@@ -192,4 +192,8 @@ export class SessionController {
 
 function streamKey(message) {
   return `${message.role ?? 'assistant'}:${message.kind ?? 'text'}`;
+}
+
+function agentPromptFromMessage(message, payload) {
+  return String(payload?.agentContent ?? message?.payload?.agentContent ?? message?.content ?? '');
 }

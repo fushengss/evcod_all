@@ -20,7 +20,12 @@ import { chatMessagesToStreamItems } from '../chat/chatStreamAdapter';
 import { compactJson, isThinkingMessage, parseThinking, parseTool, parseUsage } from '../messageParts';
 import type { AgentCatalogEntry, AgentSession, ChatMessage, RpcEvent } from '../types';
 import { ChatStreamView } from './chat/ChatStreamView';
-import { ComposerInput } from './chat/ComposerInput';
+import {
+  ComposerInput,
+  type ComposerContextSummary,
+  type ComposerConversationSummary,
+  type ComposerUsageSummary,
+} from './chat/ComposerInput';
 
 const AGENTS = ['claude', 'opencode', 'codex', 'gemini', 'qwen'];
 // Free, no-auth opencode-hosted models so the chat works out of the box; the
@@ -101,16 +106,7 @@ export function ConversationView(props: {
       .then(([messageItems, sessions]) => {
         if (!active) return;
         setMessages(messageItems);
-        const next = sessions[0];
-        setSession(next);
-        if (next?.agentType) {
-          setAgentType(next.agentType);
-          setModel(defaultModelForAgent(next.agentType));
-        } else {
-          const nextAgent = activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType;
-          setAgentType(nextAgent);
-          setModel(defaultModelForAgent(nextAgent));
-        }
+        applyLoadedSession(sessions[0]);
       })
       .catch((error) => {
         if (active) toastError(error, 'Could not load conversation');
@@ -181,6 +177,30 @@ export function ConversationView(props: {
     const node = listRef.current;
     if (!node) return;
     stickToBottomRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 96;
+  }
+
+  function applyLoadedSession(next: AgentSession | undefined) {
+    setSession(next);
+    if (next?.agentType) {
+      setAgentType(next.agentType);
+      setModel(defaultModelForAgent(next.agentType));
+      return;
+    }
+    const nextAgent = activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType;
+    setAgentType(nextAgent);
+    setModel(defaultModelForAgent(nextAgent));
+  }
+
+  async function syncConversation() {
+    if (!props.api || !props.conversationId) return;
+    try {
+      const [messageItems, sessions] = await Promise.all([props.api.listMessages(props.conversationId), props.api.listAgentSessions(props.conversationId)]);
+      setMessages(messageItems);
+      applyLoadedSession(sessions[0]);
+      toast('Conversation synced', 'success');
+    } catch (error) {
+      toastError(error, 'Could not sync conversation');
+    }
   }
 
   async function ensureConversation() {
@@ -265,7 +285,10 @@ export function ConversationView(props: {
       const conversationId = activeSession.conversationId ?? (await ensureConversation());
       if (!conversationId) return false;
       setDraft('');
-      const result = await props.api.sendMessage(conversationId, content);
+      const agentContent = buildAgentPrompt(content, { fastMode, planMode, effort, permissionMode });
+      const result = await props.api.sendMessage(conversationId, content, {
+        payload: buildSendPayload(content, agentContent, { fastMode, planMode, effort, permissionMode }),
+      });
       setMessages((items) => result.messages.reduce(upsertMessage, items));
       return true;
     } catch (error) {
@@ -291,6 +314,21 @@ export function ConversationView(props: {
     [catalogEntries],
   );
   const modelOptions = useMemo(() => buildModelOptions(catalogEntries.find((entry) => entry.id === agentType), model, agentType), [agentType, catalogEntries, model]);
+  const selectedModelLabel = useMemo(() => modelOptions.find((option) => option.value === model)?.label ?? shortModelLabel(model), [model, modelOptions]);
+  const conversationSummary = useMemo(() => buildConversationSummary(messages, props.conversationId), [messages, props.conversationId]);
+  const usageSummary = useMemo(() => buildUsageSummary(messages), [messages]);
+  const contextSummary = useMemo(
+    () =>
+      buildContextSummary(messages, usageSummary, {
+        model,
+        modelLabel: selectedModelLabel,
+        fastMode,
+        planMode,
+        effort,
+        permissionMode,
+      }),
+    [effort, fastMode, messages, model, permissionMode, planMode, selectedModelLabel, usageSummary],
+  );
 
   function defaultModelForAgent(nextAgent: string) {
     const entry = agentCatalog.find((item) => item.id === nextAgent);
@@ -336,6 +374,10 @@ export function ConversationView(props: {
         onFastModeChange={setFastMode}
         planMode={planMode}
         onPlanModeChange={setPlanMode}
+        conversationSummary={conversationSummary}
+        contextSummary={contextSummary}
+        usageSummary={usageSummary}
+        onSyncConversation={syncConversation}
         session={session}
         statusText={statusText}
         disabled={composerBusy}
@@ -558,6 +600,148 @@ function titleCase(value: string) {
 function shortModelLabel(value: string) {
   const slash = value.lastIndexOf('/');
   return slash >= 0 ? value.slice(slash + 1) : value;
+}
+
+type TurnControlState = {
+  fastMode: boolean;
+  planMode: boolean;
+  effort: string;
+  permissionMode: string;
+};
+
+function buildAgentPrompt(content: string, controls: TurnControlState) {
+  const directives = buildModeDirectives(controls);
+  if (directives.length === 0) return content;
+  return ['EVCOD turn controls:', ...directives.map((item) => `- ${item}`), '', 'User request:', content].join('\n');
+}
+
+function buildSendPayload(content: string, agentContent: string, controls: TurnControlState): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    modes: {
+      fastMode: controls.fastMode,
+      planMode: controls.planMode,
+      effort: controls.effort,
+      permissionMode: controls.permissionMode,
+    },
+  };
+  if (agentContent !== content) payload.agentContent = agentContent;
+  return payload;
+}
+
+function buildModeDirectives(controls: TurnControlState) {
+  const directives: string[] = [];
+  if (controls.fastMode) {
+    directives.push('Fast mode: prioritize the shortest reliable path, avoid optional exploration, and keep the final answer concise.');
+  }
+  if (controls.planMode) {
+    directives.push('Plan mode: produce a concrete plan first; do not modify files or run write/destructive commands until the user approves implementation.');
+  }
+  if (controls.permissionMode === 'read-only') {
+    directives.push('Permission mode: read-only. Inspect and explain only; do not modify files or persistent state.');
+  } else if (controls.permissionMode === 'ask-first') {
+    directives.push('Permission mode: ask before file writes, destructive commands, dependency installs, or long-running actions.');
+  }
+  if (controls.effort && controls.effort !== 'extra-high') {
+    directives.push(`Reasoning effort: ${controls.effort}.`);
+  }
+  return directives;
+}
+
+function buildConversationSummary(messages: ChatMessage[], conversationId?: string): ComposerConversationSummary {
+  const sorted = [...messages].sort(bySeq);
+  const last = sorted[sorted.length - 1];
+  return {
+    conversationId,
+    totalMessages: messages.length,
+    userMessages: messages.filter((message) => message.role === 'user').length,
+    assistantMessages: messages.filter((message) => message.role === 'assistant').length,
+    terminalMessages: messages.filter((message) => message.source === 'terminal').length,
+    webMessages: messages.filter((message) => message.source === 'web' || !message.source).length,
+    lastMessageAt: last?.createdAt,
+  };
+}
+
+function buildUsageSummary(messages: ChatMessage[]): ComposerUsageSummary {
+  const usages = messages.filter((message) => message.kind === 'usage').map(parseUsage);
+  const totals = usages.reduce(
+    (sum, usage) => ({
+      input: sum.input + (usage.input ?? 0),
+      output: sum.output + (usage.output ?? 0),
+      reasoning: sum.reasoning + (usage.reasoning ?? 0),
+      total: sum.total + (usage.total ?? 0),
+      totalCostUsd: sum.totalCostUsd + (usage.totalCostUsd ?? 0),
+    }),
+    { input: 0, output: 0, reasoning: 0, total: 0, totalCostUsd: 0 },
+  );
+  const last = usages[usages.length - 1];
+  return {
+    hasUsage: usages.length > 0,
+    turns: usages.length,
+    input: totals.input,
+    output: totals.output,
+    reasoning: totals.reasoning,
+    total: totals.total,
+    lastInput: last?.input,
+    lastOutput: last?.output,
+    lastReasoning: last?.reasoning,
+    lastTotal: last?.total,
+    totalCostUsd: totals.totalCostUsd > 0 ? totals.totalCostUsd : undefined,
+  };
+}
+
+function buildContextSummary(
+  messages: ChatMessage[],
+  usageSummary: ComposerUsageSummary,
+  options: TurnControlState & { model: string; modelLabel: string },
+): ComposerContextSummary {
+  const measured = latestMeasuredContext(messages);
+  const maxTokens = measured?.maxTokens ?? inferContextWindow(options.model);
+  const estimatedUsed = Math.max(usageSummary.total, estimateMessageTokens(messages));
+  const usedTokens = measured?.usedTokens ?? estimatedUsed;
+  const percentage = maxTokens > 0 ? (usedTokens / maxTokens) * 100 : 0;
+  return {
+    usedTokens,
+    maxTokens,
+    percentage,
+    measured: Boolean(measured),
+    messageCount: messages.length,
+    activeModes: activeModeLabels(options),
+    modelLabel: options.modelLabel,
+  };
+}
+
+function latestMeasuredContext(messages: ChatMessage[]) {
+  for (const message of [...messages].reverse()) {
+    if (message.kind !== 'usage') continue;
+    const usage = parseUsage(message);
+    if (usage.contextWindowMaxTokens !== undefined && usage.contextWindowUsedTokens !== undefined) {
+      return { maxTokens: usage.contextWindowMaxTokens, usedTokens: usage.contextWindowUsedTokens };
+    }
+  }
+  return undefined;
+}
+
+function estimateMessageTokens(messages: ChatMessage[]) {
+  const chars = messages.reduce((sum, message) => sum + (message.content?.length ?? 0), 0);
+  return Math.ceil(chars / 4);
+}
+
+function inferContextWindow(model: string) {
+  const value = model.toLowerCase();
+  if (value.includes('1m') || value.includes('1-million') || value.includes('gemini')) return 1_000_000;
+  if (value.includes('gpt-5') || value.includes('codex')) return 400_000;
+  if (value.includes('opus') || value.includes('sonnet') || value.includes('claude')) return 200_000;
+  return 200_000;
+}
+
+function activeModeLabels(controls: TurnControlState) {
+  const labels: string[] = [];
+  if (controls.fastMode) labels.push('Fast');
+  if (controls.planMode) labels.push('Plan');
+  if (controls.permissionMode === 'read-only') labels.push('Read only');
+  if (controls.permissionMode === 'ask-first') labels.push('Ask first');
+  if (controls.effort && controls.effort !== 'extra-high') labels.push(`Effort ${controls.effort}`);
+  return labels;
 }
 
 function messageLabel(message: ChatMessage) {

@@ -1,15 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import {
   ArrowUp,
+  BarChart3,
   Bot,
   Brain,
   ChevronDown,
   Check,
   FileText,
+  Gauge,
   ListChecks,
   LoaderCircle,
+  MessageSquare,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Square,
   X,
@@ -22,6 +26,40 @@ export type ComposerOption = {
   value: string;
   label: string;
   description?: string;
+};
+
+export type ComposerConversationSummary = {
+  conversationId?: string;
+  totalMessages: number;
+  userMessages: number;
+  assistantMessages: number;
+  terminalMessages: number;
+  webMessages: number;
+  lastMessageAt?: string;
+};
+
+export type ComposerContextSummary = {
+  usedTokens: number;
+  maxTokens: number;
+  percentage: number;
+  measured: boolean;
+  messageCount: number;
+  activeModes: string[];
+  modelLabel: string;
+};
+
+export type ComposerUsageSummary = {
+  hasUsage: boolean;
+  turns: number;
+  input: number;
+  output: number;
+  reasoning: number;
+  total: number;
+  lastInput?: number;
+  lastOutput?: number;
+  lastReasoning?: number;
+  lastTotal?: number;
+  totalCostUsd?: number;
 };
 
 type ComposerAttachment = {
@@ -51,6 +89,10 @@ export function ComposerInput(props: {
   onFastModeChange: (value: boolean) => void;
   planMode: boolean;
   onPlanModeChange: (value: boolean) => void;
+  conversationSummary: ComposerConversationSummary;
+  contextSummary: ComposerContextSummary;
+  usageSummary: ComposerUsageSummary;
+  onSyncConversation: () => Promise<void>;
   session?: AgentSession;
   statusText: string;
   disabled: boolean;
@@ -61,6 +103,7 @@ export function ComposerInput(props: {
 }) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [syncingConversation, setSyncingConversation] = useState(false);
   const hasSendableContent = props.draft.trim().length > 0 || attachments.length > 0;
   const running = Boolean(props.session?.lockOwner);
   const primaryCancels = running && !hasSendableContent;
@@ -85,6 +128,15 @@ export function ComposerInput(props: {
       next.push(await readComposerAttachment(file));
     }
     setAttachments((items) => [...items, ...next]);
+  }
+
+  async function syncConversation() {
+    setSyncingConversation(true);
+    try {
+      await props.onSyncConversation();
+    } finally {
+      setSyncingConversation(false);
+    }
   }
 
   return (
@@ -182,29 +234,6 @@ export function ComposerInput(props: {
               onChange={props.onPermissionModeChange}
             />
 
-            <button
-              type="button"
-              className={cx('composer-icon-button', props.fastMode && 'active')}
-              title={props.fastMode ? 'Fast mode on' : 'Fast mode off'}
-              aria-label="Toggle fast mode"
-              aria-pressed={props.fastMode}
-              disabled={props.disabled || running}
-              onClick={() => props.onFastModeChange(!props.fastMode)}
-            >
-              <Zap size={20} />
-            </button>
-
-            <button
-              type="button"
-              className={cx('composer-icon-button', props.planMode && 'active')}
-              title={props.planMode ? 'Plan mode on' : 'Plan mode off'}
-              aria-label="Toggle plan mode"
-              aria-pressed={props.planMode}
-              disabled={props.disabled || running}
-              onClick={() => props.onPlanModeChange(!props.planMode)}
-            >
-              <ListChecks size={20} />
-            </button>
           </div>
 
           <div className="composer-toolbar-right">
@@ -237,10 +266,175 @@ export function ComposerInput(props: {
                 <ShieldCheck size={12} /> {props.session.lockOwner}
               </span>
             ) : null}
+            {props.lockedByTerminal ? <span className="terminal-drive-chip">Terminal turn</span> : null}
           </span>
-          {props.lockedByTerminal ? <span>Terminal is driving this turn</span> : null}
+          <div className="composer-footer-tools" aria-label="Composer controls">
+            <ComposerFooterToggle
+              title={props.fastMode ? 'Fast mode on' : 'Fast mode off'}
+              label="Fast"
+              icon={<Zap size={15} />}
+              active={props.fastMode}
+              disabled={props.disabled || running}
+              onClick={() => props.onFastModeChange(!props.fastMode)}
+              ariaLabel="Toggle fast mode"
+            />
+            <ComposerFooterToggle
+              title={props.planMode ? 'Plan mode on' : 'Plan mode off'}
+              label="Plan"
+              icon={<ListChecks size={15} />}
+              active={props.planMode}
+              disabled={props.disabled || running}
+              onClick={() => props.onPlanModeChange(!props.planMode)}
+              ariaLabel="Toggle plan mode"
+            />
+            <ComposerInfoButton title="Conversation summary" label="Chat" icon={<MessageSquare size={15} />}>
+              <SummaryHeader title="Conversation" detail={props.conversationSummary.conversationId ? shortId(props.conversationSummary.conversationId) : 'No conversation'} />
+              <SummaryGrid
+                rows={[
+                  ['Messages', formatCount(props.conversationSummary.totalMessages)],
+                  ['User', formatCount(props.conversationSummary.userMessages)],
+                  ['Assistant', formatCount(props.conversationSummary.assistantMessages)],
+                  ['Terminal', formatCount(props.conversationSummary.terminalMessages)],
+                  ['Chat', formatCount(props.conversationSummary.webMessages)],
+                  ['Updated', props.conversationSummary.lastMessageAt ? formatClock(props.conversationSummary.lastMessageAt) : 'Never'],
+                ]}
+              />
+              <button type="button" className="composer-popover-action" disabled={syncingConversation || !props.conversationSummary.conversationId} onClick={() => void syncConversation()}>
+                <RefreshCw size={13} className={syncingConversation ? 'spin' : undefined} />
+                Sync conversation
+              </button>
+            </ComposerInfoButton>
+            <ComposerInfoButton title="Context summary" label="Context" icon={<Gauge size={15} />} metric={`${Math.round(props.contextSummary.percentage)}%`}>
+              <SummaryHeader title="Context" detail={props.contextSummary.measured ? 'Reported by agent' : 'Estimated from conversation'} />
+              <ContextMeter percentage={props.contextSummary.percentage} />
+              <SummaryGrid
+                rows={[
+                  ['Used', formatCount(props.contextSummary.usedTokens)],
+                  ['Window', formatCount(props.contextSummary.maxTokens)],
+                  ['Messages', formatCount(props.contextSummary.messageCount)],
+                  ['Model', props.contextSummary.modelLabel || 'CLI default'],
+                  ['Modes', props.contextSummary.activeModes.length ? props.contextSummary.activeModes.join(', ') : 'Default'],
+                ]}
+              />
+            </ComposerInfoButton>
+            <ComposerInfoButton title="Usage summary" label="Usage" icon={<BarChart3 size={15} />} metric={props.usageSummary.hasUsage ? formatTokenLabel(props.usageSummary.total) : '0'}>
+              <SummaryHeader title="Usage" detail={props.usageSummary.hasUsage ? `${props.usageSummary.turns} reported turns` : 'No usage event yet'} />
+              <SummaryGrid
+                rows={[
+                  ['Input', formatCount(props.usageSummary.input)],
+                  ['Output', formatCount(props.usageSummary.output)],
+                  ['Reasoning', formatCount(props.usageSummary.reasoning)],
+                  ['Total', formatCount(props.usageSummary.total)],
+                  ['Last turn', props.usageSummary.lastTotal !== undefined ? formatTokenLabel(props.usageSummary.lastTotal) : 'None'],
+                  ['Cost', props.usageSummary.totalCostUsd !== undefined ? formatUsd(props.usageSummary.totalCostUsd) : 'Not reported'],
+                ]}
+              />
+            </ComposerInfoButton>
+          </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+function ComposerFooterToggle(props: {
+  title: string;
+  label: string;
+  icon: ReactNode;
+  active: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+  ariaLabel: string;
+}) {
+  return (
+    <button
+      type="button"
+      className={cx('composer-footer-button', props.active && 'active')}
+      title={props.title}
+      aria-label={props.ariaLabel}
+      aria-pressed={props.active}
+      disabled={props.disabled}
+      onClick={props.onClick}
+    >
+      {props.icon}
+      <span>{props.label}</span>
+    </button>
+  );
+}
+
+function ComposerInfoButton(props: { title: string; label: string; icon: ReactNode; metric?: string; children: ReactNode }) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return undefined;
+    function onPointerDown(event: PointerEvent) {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') setOpen(false);
+    }
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+  return (
+    <div ref={rootRef} className="composer-info-wrap">
+      <button
+        type="button"
+        className={cx('composer-footer-button', open && 'open')}
+        title={props.title}
+        aria-label={props.title}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {props.icon}
+        <span>{props.label}</span>
+        {props.metric ? <em>{props.metric}</em> : null}
+      </button>
+      {open ? (
+        <div className="composer-info-popover" role="dialog" aria-label={props.title}>
+          {props.children}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function SummaryHeader(props: { title: string; detail: string }) {
+  return (
+    <div className="composer-summary-header">
+      <strong>{props.title}</strong>
+      <small>{props.detail}</small>
+    </div>
+  );
+}
+
+function SummaryGrid(props: { rows: Array<[string, string]> }) {
+  return (
+    <div className="composer-summary-grid">
+      {props.rows.map(([label, value]) => (
+        <div key={label}>
+          <span>{label}</span>
+          <strong>{value}</strong>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ContextMeter(props: { percentage: number }) {
+  const clamped = Math.max(0, Math.min(100, props.percentage));
+  const style = { '--context-progress': `${clamped * 3.6}deg` } as CSSProperties;
+  return (
+    <div className="composer-context-meter-row">
+      <span className={cx('composer-context-meter', clamped >= 90 ? 'danger' : clamped >= 70 ? 'warn' : undefined)} style={style}>
+        <span />
+      </span>
+      <strong>{Math.round(props.percentage)}% used</strong>
     </div>
   );
 }
@@ -331,6 +525,33 @@ const PERMISSION_OPTIONS: ComposerOption[] = [
   { value: 'ask-first', label: 'Ask first' },
   { value: 'read-only', label: 'Read only' },
 ];
+
+function formatCount(value: number) {
+  if (!Number.isFinite(value)) return '0';
+  return Math.round(value).toLocaleString();
+}
+
+function formatTokenLabel(value: number) {
+  if (!Number.isFinite(value) || value <= 0) return '0';
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1)}m`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}k`;
+  return String(Math.round(value));
+}
+
+function formatClock(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatUsd(value: number) {
+  if (!Number.isFinite(value) || value <= 0) return 'Not reported';
+  return value < 0.01 ? `$${value.toFixed(4)}` : `$${value.toFixed(2)}`;
+}
+
+function shortId(value: string) {
+  return value.length > 10 ? `${value.slice(0, 4)}...${value.slice(-4)}` : value;
+}
 
 async function readComposerAttachment(file: File): Promise<ComposerAttachment> {
   const base = {

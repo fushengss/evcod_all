@@ -153,6 +153,34 @@ try {
   await page.keyboard.press('Escape');
   await expect(page.getByRole('button', { name: 'Toggle fast mode' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Toggle plan mode' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Conversation summary' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Context summary' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Usage summary' })).toBeVisible();
+  await page.getByRole('button', { name: 'Conversation summary' }).click();
+  await expect(page.getByRole('dialog', { name: 'Conversation summary' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Context summary' }).click();
+  await expect(page.getByRole('dialog', { name: 'Context summary' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Usage summary' }).click();
+  await expect(page.getByRole('dialog', { name: 'Usage summary' })).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'Toggle fast mode' }).click();
+  await page.getByRole('button', { name: 'Toggle plan mode' }).click();
+  await page.getByRole('textbox', { name: 'Send a prompt' }).fill('mode-check');
+  await page.getByRole('button', { name: /^Send$/ }).click();
+  await page.getByText('Fast mode: prioritize').waitFor();
+  await page.getByText('Plan mode: produce').waitFor();
+  await expect(page.locator('.chat-user-bubble', { hasText: 'mode-check' })).toHaveCount(1);
+  const modeMessages = await api(`/api/conversations/${fakeConversation.id}/messages`);
+  const modeMessage = modeMessages.find((message) => message.content === 'mode-check');
+  assert(modeMessage?.payload?.agentContent?.includes('EVCOD turn controls'), 'mode message carries hidden agentContent');
+  assert(modeMessage.payload.agentContent.includes('User request:\nmode-check'), 'hidden agentContent keeps visible prompt as user request');
+  await expect(page.getByRole('button', { name: 'Toggle fast mode' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Toggle fast mode' }).click();
+  await page.getByRole('button', { name: 'Toggle plan mode' }).click();
+
   await page.getByRole('textbox', { name: 'Send a prompt' }).fill('pane-a-sync');
   await page.getByRole('button', { name: /^Send$/ }).click();
   await page.getByText('Fake fake received: pane-a-sync').waitFor();
@@ -236,6 +264,8 @@ try {
   await page.locator('.tool-detail-section', { hasText: 'Content' }).first().waitFor();
   await page.getByText('file body').first().waitFor();
   await page.getByText('5 tokens').first().waitFor();
+  await page.getByRole('button', { name: 'Usage summary' }).click();
+  await expect(page.getByRole('dialog', { name: 'Usage summary' })).toContainText('5');
 
   if (pageErrors.length > 0) throw new Error(`Browser page errors: ${pageErrors.join('; ')}`);
   console.log('agent pane flow ok');

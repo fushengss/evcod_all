@@ -32,7 +32,12 @@ export type EvcodToolStatus = 'running' | 'completed' | 'failed' | 'canceled';
 export type EvcodUsage = {
   input?: number;
   output?: number;
+  reasoning?: number;
   total?: number;
+  contextWindowMaxTokens?: number;
+  contextWindowUsedTokens?: number;
+  totalCostUsd?: number;
+  cache?: unknown;
   label: string;
   raw?: unknown;
 };
