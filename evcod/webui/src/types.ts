@@ -164,6 +164,125 @@ export type DirectoryListing = {
   entries: DirectoryEntry[];
 };
 
+export type HostOverview = {
+  hostname: string;
+  os: string;
+  arch: string;
+  platform: string;
+  goVersion: string;
+  cpuCount: number;
+  cwd: string;
+  homeDir: string;
+  tempDir: string;
+  defaultShell: string;
+  defaultStatePath: string;
+  uptimeSeconds?: number;
+};
+
+export type HostResourceUsage = {
+  totalBytes: number;
+  usedBytes: number;
+  freeBytes: number;
+  usedPercent: number;
+};
+
+export type HostDiskPartition = {
+  name: string;
+  mountPoint: string;
+  fileSystem?: string;
+  usage: HostResourceUsage;
+};
+
+export type HostDiskIO = {
+  readBytesPerSecond: number;
+  writeBytesPerSecond: number;
+  readBytes?: number;
+  writeBytes?: number;
+};
+
+export type HostNetworkIO = {
+  rxBytesPerSecond: number;
+  txBytesPerSecond: number;
+  rxBytes?: number;
+  txBytes?: number;
+};
+
+export type HostPerformance = {
+  timestamp: string;
+  cpuPercent: number;
+  loadAverage?: number;
+  memory: HostResourceUsage;
+  disk: HostResourceUsage;
+  disks: HostDiskPartition[];
+  diskIo: HostDiskIO;
+  networkIo: HostNetworkIO;
+};
+
+export type HostMetricSample = {
+  timestamp: string;
+  cpuPercent: number;
+  memoryUsedPercent: number;
+  diskUsedPercent: number;
+  diskReadBytesPerSecond?: number;
+  diskWriteBytesPerSecond?: number;
+  networkRxBytesPerSecond?: number;
+  networkTxBytesPerSecond?: number;
+  sampleCount?: number;
+};
+
+export type HostHistoryBucket = {
+  label: string;
+  maxAgeSeconds: number;
+  intervalSeconds: number;
+};
+
+export type HostHistory = {
+  retentionDays: number;
+  buckets: HostHistoryBucket[];
+  samples: HostMetricSample[];
+};
+
+export type HostIPInterface = {
+  name: string;
+  hardwareAddr?: string;
+  flags: string[];
+  addresses: string[];
+};
+
+export type HostProcess = {
+  pid: number;
+  ppid?: number;
+  name: string;
+  cpuPercent?: number;
+  memoryBytes?: number;
+  command?: string;
+};
+
+export type HostPort = {
+  protocol: string;
+  localAddress: string;
+  localPort: string;
+  remoteAddress?: string;
+  remotePort?: string;
+  state?: string;
+  pid?: number;
+  processName?: string;
+};
+
+export type HostFileEntry = {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  modifiedAt?: string;
+};
+
+export type HostFileListing = {
+  path: string;
+  parent?: string;
+  entries: HostFileEntry[];
+};
+
 export type Worktree = {
   id: string;
   projectId: string;

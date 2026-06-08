@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -29,6 +30,7 @@ type state struct {
 	MessageSeq    int64                     `json:"messageSeq,omitempty"`
 	AgentSessions []domain.AgentSession     `json:"agentSessions,omitempty"`
 	TerminalPanes []domain.TerminalPane     `json:"terminalPanes"`
+	HostMetrics   []domain.HostMetricSample `json:"hostMetrics,omitempty"`
 	Meta          map[string]map[string]any `json:"meta,omitempty"`
 }
 
@@ -384,6 +386,45 @@ func (s *Store) DeleteTerminalPane(id string) error {
 	return s.saveLocked()
 }
 
+func (s *Store) HostMetricSamples() []domain.HostMetricSample {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	items := clone(s.data.HostMetrics)
+	sortHostMetricSamples(items)
+	return items
+}
+
+func (s *Store) AddHostMetricSample(sample domain.HostMetricSample, retention time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sample.SampleCount <= 0 {
+		sample.SampleCount = 1
+	}
+	if sample.Timestamp == "" {
+		sample.Timestamp = Now()
+	}
+	now, err := time.Parse(time.RFC3339Nano, sample.Timestamp)
+	if err != nil {
+		now = time.Now().UTC()
+		sample.Timestamp = now.Format(time.RFC3339Nano)
+	}
+	cutoff := now.Add(-retention)
+	items := append(s.data.HostMetrics, sample)
+	kept := make([]domain.HostMetricSample, 0, len(items))
+	for _, item := range items {
+		t, err := time.Parse(time.RFC3339Nano, item.Timestamp)
+		if err != nil || t.Before(cutoff) {
+			continue
+		}
+		if item.SampleCount <= 0 {
+			item.SampleCount = 1
+		}
+		kept = append(kept, item)
+	}
+	s.data.HostMetrics = compactHostMetricSamples(kept, now)
+	return s.saveLocked()
+}
+
 func (s *Store) saveLocked() error {
 	if s.path == "" {
 		return errors.New("store path is empty")
@@ -434,4 +475,84 @@ func filter[T any](items []T, keep func(T) bool) []T {
 		}
 	}
 	return out
+}
+
+func compactHostMetricSamples(items []domain.HostMetricSample, now time.Time) []domain.HostMetricSample {
+	type bucket struct {
+		timestamp time.Time
+		cpu       float64
+		memory    float64
+		disk      float64
+		diskRead  float64
+		diskWrite float64
+		netRx     float64
+		netTx     float64
+		count     int
+	}
+	buckets := map[int64]*bucket{}
+	for _, item := range items {
+		t, err := time.Parse(time.RFC3339Nano, item.Timestamp)
+		if err != nil {
+			continue
+		}
+		age := now.Sub(t)
+		interval := hostMetricInterval(age)
+		startUnix := (t.Unix() / int64(interval.Seconds())) * int64(interval.Seconds())
+		start := time.Unix(startUnix, 0).UTC()
+		count := item.SampleCount
+		if count <= 0 {
+			count = 1
+		}
+		entry := buckets[startUnix]
+		if entry == nil {
+			entry = &bucket{timestamp: start}
+			buckets[startUnix] = entry
+		}
+		entry.cpu += item.CPUPercent * float64(count)
+		entry.memory += item.MemoryUsedPercent * float64(count)
+		entry.disk += item.DiskUsedPercent * float64(count)
+		entry.diskRead += float64(item.DiskReadBytesPerSecond) * float64(count)
+		entry.diskWrite += float64(item.DiskWriteBytesPerSecond) * float64(count)
+		entry.netRx += float64(item.NetworkRxBytesPerSecond) * float64(count)
+		entry.netTx += float64(item.NetworkTxBytesPerSecond) * float64(count)
+		entry.count += count
+	}
+	out := make([]domain.HostMetricSample, 0, len(buckets))
+	for _, entry := range buckets {
+		if entry.count == 0 {
+			continue
+		}
+		out = append(out, domain.HostMetricSample{
+			Timestamp:               entry.timestamp.Format(time.RFC3339Nano),
+			CPUPercent:              round2(entry.cpu / float64(entry.count)),
+			MemoryUsedPercent:       round2(entry.memory / float64(entry.count)),
+			DiskUsedPercent:         round2(entry.disk / float64(entry.count)),
+			DiskReadBytesPerSecond:  int64(entry.diskRead / float64(entry.count)),
+			DiskWriteBytesPerSecond: int64(entry.diskWrite / float64(entry.count)),
+			NetworkRxBytesPerSecond: int64(entry.netRx / float64(entry.count)),
+			NetworkTxBytesPerSecond: int64(entry.netTx / float64(entry.count)),
+			SampleCount:             entry.count,
+		})
+	}
+	sortHostMetricSamples(out)
+	return out
+}
+
+func hostMetricInterval(age time.Duration) time.Duration {
+	switch {
+	case age <= 6*time.Hour:
+		return time.Minute
+	case age <= 24*time.Hour:
+		return 5 * time.Minute
+	default:
+		return 30 * time.Minute
+	}
+}
+
+func sortHostMetricSamples(items []domain.HostMetricSample) {
+	sort.Slice(items, func(i, j int) bool { return items[i].Timestamp < items[j].Timestamp })
+}
+
+func round2(value float64) float64 {
+	return float64(int(value*100+0.5)) / 100
 }

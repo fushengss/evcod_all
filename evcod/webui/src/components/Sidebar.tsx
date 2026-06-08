@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   Bot,
   Folder,
+  GitBranch,
   KeyRound,
   MessageSquare,
   PanelLeftClose,
@@ -17,7 +18,7 @@ import { CoreApi } from '../api';
 import { useAppStore } from '../store';
 import { cx, formatDateTime } from '../lib';
 import { confirmDialog, toast, toastError } from '../feedback';
-import type { Conversation, Project } from '../types';
+import type { Conversation, Project, Worktree } from '../types';
 import { DirectoryPicker } from './DirectoryPicker';
 
 export function Sidebar(props: {
@@ -25,14 +26,17 @@ export function Sidebar(props: {
   api?: CoreApi;
   activeCoreId?: string;
   activeProjectId?: string;
+  activeWorktreeId?: string;
   activeConversationId?: string;
   projects: Project[];
+  worktrees: Worktree[];
   conversations: Conversation[];
   showChatControls: boolean;
   onCore: (id: string) => void;
   onSettings: () => void;
   onToggleRail: () => void;
   onProject: (id?: string) => void;
+  onWorktree: (id: string) => void;
   onConversation: (id: string) => void;
   onNewChat: () => void;
   onDeleteProject: (id: string) => void;
@@ -126,47 +130,79 @@ export function Sidebar(props: {
         <span className="rail-label">Collapse</span>
       </button>
 
-      <div className="project-stack">
-        {props.projects.map((project) => (
-          <div className={cx('project-token-wrap', project.id === props.activeProjectId && 'active')} key={project.id}>
-            <button
-              className={cx('project-token', project.id === props.activeProjectId && 'active')}
-              title={project.path}
-              onClick={() => props.onProject(project.id)}
-            >
-              <span className="project-token-letter">{project.name.slice(0, 1).toUpperCase()}</span>
-              <span className="rail-label">{project.name}</span>
-            </button>
-            {props.railExpanded ? (
-              <button className="token-trash" aria-label={`Remove ${project.name}`} onClick={() => deleteProject(project)}>
-                <Trash2 size={13} />
+      <div className="project-stack host-tree">
+        {connections.map((core) => {
+          const coreActive = core.id === props.activeCoreId;
+          return (
+            <div className={cx('host-tree-group', coreActive && 'active')} key={core.id}>
+              <button
+                className={cx('project-token host-token', coreActive && !props.activeProjectId && 'active')}
+                title={core.endpoint}
+                onClick={() => props.onCore(core.id)}
+              >
+                <Server size={15} />
+                <span className="rail-label token-text">
+                  <span className="token-title">{core.alias}</span>
+                  <small>{core.endpoint.replace(/^https?:\/\//, '')}</small>
+                </span>
               </button>
-            ) : null}
-          </div>
-        ))}
-        <button className="project-token add" onClick={addProjectClick} title="Add the project from the fields below">
-          <Plus size={15} />
-          <span className="rail-label">Add project</span>
-        </button>
+
+              {props.railExpanded && coreActive ? (
+                <div className="tree-children">
+                  {props.projects.map((project) => (
+                    <div className={cx('project-token-wrap tree-project', project.id === props.activeProjectId && 'active')} key={project.id}>
+                      <button
+                        className={cx('project-token', project.id === props.activeProjectId && 'active')}
+                        title={project.path}
+                        onClick={() => props.onProject(project.id)}
+                      >
+                        <span className="project-token-letter">{project.name.slice(0, 1).toUpperCase()}</span>
+                        <span className="rail-label token-text">
+                          <span className="token-title">{project.name}</span>
+                          <small>{project.path}</small>
+                        </span>
+                      </button>
+                      {props.railExpanded ? (
+                        <button className="token-trash" aria-label={`Remove ${project.name}`} onClick={() => deleteProject(project)}>
+                          <Trash2 size={13} />
+                        </button>
+                      ) : null}
+                      {project.id === props.activeProjectId ? (
+                        <div className="worktree-children">
+                          {props.worktrees.map((worktree) => (
+                            <button
+                              className={cx('worktree-token', worktree.id === props.activeWorktreeId && 'active')}
+                              key={worktree.id}
+                              title={worktree.path}
+                              onClick={() => props.onWorktree(worktree.id)}
+                            >
+                              <GitBranch size={13} />
+                              <span className="rail-label token-text">
+                                <span className="token-title">{worktree.name}</span>
+                                <small>{worktree.branch ?? worktree.path}</small>
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  ))}
+                  <button className="project-token add" onClick={addProjectClick} title="Add the project from the fields below">
+                    <Plus size={15} />
+                    <span className="rail-label">Add project</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
       </div>
 
       {props.railExpanded ? (
         <div className="rail-details">
           <section className="side-section">
             <div className="side-heading">
-              <Server size={14} /> Core connection
-            </div>
-            <div className="stack">
-              {connections.map((core) => (
-                <button
-                  className={cx('list-row', core.id === props.activeCoreId && 'active')}
-                  key={core.id}
-                  onClick={() => props.onCore(core.id)}
-                >
-                  <span>{core.alias}</span>
-                  <small>{core.endpoint.replace(/^https?:\/\//, '')}</small>
-                </button>
-              ))}
+              <Server size={14} /> Host connection
             </div>
             <div className="form-grid">
               <input value={alias} onChange={(event) => setAlias(event.target.value)} placeholder="Alias" />

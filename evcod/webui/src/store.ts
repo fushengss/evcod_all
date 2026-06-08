@@ -5,6 +5,7 @@ import type { CoreConnection, FrontendSettings, FrontendUiStyle } from './types'
 export type AppMode = 'terminal' | 'conversation';
 export type WorkspaceMode = AppMode | 'editor';
 export type AppView = 'workspace' | 'settings';
+export type WorkspaceScope = 'host' | 'project';
 type RightPanelTab = 'files' | 'git' | 'events';
 
 export type PaneViewState = {
@@ -16,6 +17,7 @@ type AppStore = {
   connections: CoreConnection[];
   activeCoreId?: string;
   activeView: AppView;
+  workspaceScope: WorkspaceScope;
   activeProjectId?: string;
   activePaneId?: string;
   activeConversationId?: string;
@@ -31,6 +33,7 @@ type AppStore = {
   removeConnection: (id: string) => void;
   setActiveCore: (id: string) => void;
   setActiveView: (view: AppView) => void;
+  setWorkspaceScope: (scope: WorkspaceScope) => void;
   setActiveProject: (id?: string) => void;
   setActivePane: (id?: string) => void;
   setActiveConversation: (id?: string) => void;
@@ -76,6 +79,7 @@ export const useAppStore = create<AppStore>()(
       connections: [defaultCore],
       activeCoreId: 'local',
       activeView: 'workspace',
+      workspaceScope: 'host',
       mode: 'terminal',
       paneViews: {},
       frontendSettings: DEFAULT_FRONTEND_SETTINGS,
@@ -103,11 +107,15 @@ export const useAppStore = create<AppStore>()(
           return {
             connections,
             activeCoreId: state.activeCoreId === id ? connections[0]?.id : state.activeCoreId,
+            activeProjectId: state.activeCoreId === id ? undefined : state.activeProjectId,
+            workspaceScope: state.activeCoreId === id ? 'host' : state.workspaceScope,
           };
         }),
-      setActiveCore: (id) => set({ activeCoreId: id, activePaneId: undefined, activeConversationId: undefined }),
+      setActiveCore: (id) =>
+        set({ activeCoreId: id, activeProjectId: undefined, activePaneId: undefined, activeConversationId: undefined, workspaceScope: 'host' }),
       setActiveView: (view) => set({ activeView: view }),
-      setActiveProject: (id) => set({ activeProjectId: id, activePaneId: undefined }),
+      setWorkspaceScope: (scope) => set({ workspaceScope: scope }),
+      setActiveProject: (id) => set({ activeProjectId: id, activePaneId: undefined, workspaceScope: id ? 'project' : 'host' }),
       setActivePane: (id) =>
         set((state) => {
           const paneView = id ? state.paneViews[id] : undefined;
@@ -199,6 +207,7 @@ export const useAppStore = create<AppStore>()(
           ...current,
           ...state,
           activeView: state.activeView ?? current.activeView,
+          workspaceScope: state.workspaceScope ?? current.workspaceScope,
           frontendSettings: { ...current.frontendSettings, ...(state.frontendSettings ?? {}) },
         };
       },

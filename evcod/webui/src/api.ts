@@ -15,6 +15,13 @@ import type {
   GitStashEntry,
   GitStatus,
   Project,
+  HostFileListing,
+  HostHistory,
+  HostIPInterface,
+  HostOverview,
+  HostPerformance,
+  HostPort,
+  HostProcess,
   TerminalPane,
   TerminalSnapshot,
   Worktree,
@@ -55,6 +62,40 @@ export class CoreApi {
 
   runtimeSettings() {
     return this.request<CoreRuntimeSettings>('/api/settings/runtime');
+  }
+
+  hostOverview() {
+    return this.request<HostOverview>('/api/host/overview');
+  }
+
+  hostPerformance() {
+    return this.request<HostPerformance>('/api/host/performance');
+  }
+
+  hostHistory(limit = 360) {
+    const params = new URLSearchParams();
+    if (limit > 0) params.set('limit', String(limit));
+    const query = params.toString();
+    return this.request<HostHistory>(`/api/host/history${query ? `?${query}` : ''}`);
+  }
+
+  hostInterfaces() {
+    return this.request<HostIPInterface[]>('/api/host/interfaces');
+  }
+
+  hostProcesses() {
+    return this.request<HostProcess[]>('/api/host/processes');
+  }
+
+  hostPorts() {
+    return this.request<HostPort[]>('/api/host/ports');
+  }
+
+  hostFiles(path = '') {
+    const params = new URLSearchParams();
+    if (path) params.set('path', path);
+    const query = params.toString();
+    return this.request<HostFileListing>(`/api/host/files/list${query ? `?${query}` : ''}`);
   }
 
   listProjects() {

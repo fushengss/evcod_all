@@ -120,6 +120,125 @@ type DirectoryListing struct {
 	Entries []DirectoryEntry `json:"entries"`
 }
 
+type HostOverview struct {
+	Hostname         string `json:"hostname"`
+	OS               string `json:"os"`
+	Arch             string `json:"arch"`
+	Platform         string `json:"platform"`
+	GoVersion        string `json:"goVersion"`
+	CPUCount         int    `json:"cpuCount"`
+	CWD              string `json:"cwd"`
+	HomeDir          string `json:"homeDir"`
+	TempDir          string `json:"tempDir"`
+	DefaultShell     string `json:"defaultShell"`
+	DefaultStatePath string `json:"defaultStatePath"`
+	UptimeSeconds    int64  `json:"uptimeSeconds,omitempty"`
+}
+
+type HostResourceUsage struct {
+	TotalBytes  int64   `json:"totalBytes"`
+	UsedBytes   int64   `json:"usedBytes"`
+	FreeBytes   int64   `json:"freeBytes"`
+	UsedPercent float64 `json:"usedPercent"`
+}
+
+type HostDiskPartition struct {
+	Name       string            `json:"name"`
+	MountPoint string            `json:"mountPoint"`
+	FileSystem string            `json:"fileSystem,omitempty"`
+	Usage      HostResourceUsage `json:"usage"`
+}
+
+type HostDiskIO struct {
+	ReadBytesPerSecond  int64 `json:"readBytesPerSecond"`
+	WriteBytesPerSecond int64 `json:"writeBytesPerSecond"`
+	ReadBytes           int64 `json:"readBytes,omitempty"`
+	WriteBytes          int64 `json:"writeBytes,omitempty"`
+}
+
+type HostNetworkIO struct {
+	RxBytesPerSecond int64 `json:"rxBytesPerSecond"`
+	TxBytesPerSecond int64 `json:"txBytesPerSecond"`
+	RxBytes          int64 `json:"rxBytes,omitempty"`
+	TxBytes          int64 `json:"txBytes,omitempty"`
+}
+
+type HostPerformance struct {
+	Timestamp   string              `json:"timestamp"`
+	CPUPercent  float64             `json:"cpuPercent"`
+	LoadAverage *float64            `json:"loadAverage,omitempty"`
+	Memory      HostResourceUsage   `json:"memory"`
+	Disk        HostResourceUsage   `json:"disk"`
+	Disks       []HostDiskPartition `json:"disks"`
+	DiskIO      HostDiskIO          `json:"diskIo"`
+	NetworkIO   HostNetworkIO       `json:"networkIo"`
+}
+
+type HostMetricSample struct {
+	Timestamp               string  `json:"timestamp"`
+	CPUPercent              float64 `json:"cpuPercent"`
+	MemoryUsedPercent       float64 `json:"memoryUsedPercent"`
+	DiskUsedPercent         float64 `json:"diskUsedPercent"`
+	DiskReadBytesPerSecond  int64   `json:"diskReadBytesPerSecond,omitempty"`
+	DiskWriteBytesPerSecond int64   `json:"diskWriteBytesPerSecond,omitempty"`
+	NetworkRxBytesPerSecond int64   `json:"networkRxBytesPerSecond,omitempty"`
+	NetworkTxBytesPerSecond int64   `json:"networkTxBytesPerSecond,omitempty"`
+	SampleCount             int     `json:"sampleCount,omitempty"`
+}
+
+type HostHistoryBucket struct {
+	Label           string `json:"label"`
+	MaxAgeSeconds   int64  `json:"maxAgeSeconds"`
+	IntervalSeconds int64  `json:"intervalSeconds"`
+}
+
+type HostHistory struct {
+	RetentionDays int                 `json:"retentionDays"`
+	Buckets       []HostHistoryBucket `json:"buckets"`
+	Samples       []HostMetricSample  `json:"samples"`
+}
+
+type HostIPInterface struct {
+	Name         string   `json:"name"`
+	HardwareAddr string   `json:"hardwareAddr,omitempty"`
+	Flags        []string `json:"flags"`
+	Addresses    []string `json:"addresses"`
+}
+
+type HostProcess struct {
+	PID         int     `json:"pid"`
+	PPID        int     `json:"ppid,omitempty"`
+	Name        string  `json:"name"`
+	CPUPercent  float64 `json:"cpuPercent,omitempty"`
+	MemoryBytes int64   `json:"memoryBytes,omitempty"`
+	Command     string  `json:"command,omitempty"`
+}
+
+type HostPort struct {
+	Protocol      string `json:"protocol"`
+	LocalAddress  string `json:"localAddress"`
+	LocalPort     string `json:"localPort"`
+	RemoteAddress string `json:"remoteAddress,omitempty"`
+	RemotePort    string `json:"remotePort,omitempty"`
+	State         string `json:"state,omitempty"`
+	PID           int    `json:"pid,omitempty"`
+	ProcessName   string `json:"processName,omitempty"`
+}
+
+type HostFileEntry struct {
+	Name       string  `json:"name"`
+	Path       string  `json:"path"`
+	IsDir      bool    `json:"isDir"`
+	Size       int64   `json:"size"`
+	ModifiedAt *string `json:"modifiedAt,omitempty"`
+}
+
+type HostFileListing struct {
+	Path    string          `json:"path"`
+	Parent  *string         `json:"parent,omitempty"`
+	Entries []HostFileEntry `json:"entries"`
+}
+
 type GitFileStatus struct {
 	Path     string `json:"path"`
 	Index    string `json:"index"`

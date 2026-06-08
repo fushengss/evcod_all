@@ -50,6 +50,13 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 func (r *Router) routes() {
 	r.mux.HandleFunc("/api/system", r.system)
 	r.mux.HandleFunc("/api/settings/runtime", r.runtimeSettings)
+	r.mux.HandleFunc("/api/host/overview", r.hostOverview)
+	r.mux.HandleFunc("/api/host/performance", r.hostPerformance)
+	r.mux.HandleFunc("/api/host/history", r.hostHistory)
+	r.mux.HandleFunc("/api/host/interfaces", r.hostInterfaces)
+	r.mux.HandleFunc("/api/host/processes", r.hostProcesses)
+	r.mux.HandleFunc("/api/host/ports", r.hostPorts)
+	r.mux.HandleFunc("/api/host/files/list", r.hostFilesList)
 	r.mux.HandleFunc("/api/projects", r.projects)
 	r.mux.HandleFunc("/api/projects/", r.projectByID)
 	r.mux.HandleFunc("/api/worktrees", r.worktrees)
@@ -106,6 +113,8 @@ func (r *Router) capabilities() map[string]bool {
 		"projects": true, "worktrees": true, "workspaceTabs": true, "git": true,
 		"gitHistory": true, "gitBranching": true, "gitStash": true, "conversations": true,
 		"websocketRpc": true, "websocketRelay": true, "agentCatalog": true,
+		"hostMonitoring": true, "hostHistory": true, "hostFiles": true,
+		"hostProcesses": true, "hostPorts": true, "portForwarding": false,
 	}
 }
 
@@ -146,6 +155,68 @@ func (r *Router) runtimeSettings(w http.ResponseWriter, req *http.Request) {
 			"EVCOD_API_KEY":  envPresent("EVCOD_API_KEY"),
 		},
 	})
+}
+
+func (r *Router) hostOverview(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	writeJSON(w, r.services.Host.Overview())
+}
+
+func (r *Router) hostPerformance(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	result, err := r.services.Host.Performance()
+	writeResult(w, result, err)
+}
+
+func (r *Router) hostHistory(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	limit, _ := strconv.Atoi(req.URL.Query().Get("limit"))
+	writeJSON(w, r.services.Host.History(limit))
+}
+
+func (r *Router) hostInterfaces(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	result, err := r.services.Host.Interfaces()
+	writeResult(w, result, err)
+}
+
+func (r *Router) hostProcesses(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	result, err := r.services.Host.Processes()
+	writeResult(w, result, err)
+}
+
+func (r *Router) hostPorts(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	result, err := r.services.Host.Ports()
+	writeResult(w, result, err)
+}
+
+func (r *Router) hostFilesList(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	result, err := r.services.Host.ListFiles(req.URL.Query().Get("path"))
+	writeResult(w, result, err)
 }
 
 func (r *Router) agentCatalog(w http.ResponseWriter, req *http.Request) {

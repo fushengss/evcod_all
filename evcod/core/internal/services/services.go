@@ -39,6 +39,7 @@ type Services struct {
 	Chat      *ChatService
 	Agent     *AgentService
 	Workspace *WorkspaceService
+	Host      *HostService
 	Keys      *KeyService
 }
 
@@ -52,6 +53,7 @@ func New(st *store.Store, runtime platform.Runtime, hub *events.Hub) *Services {
 	s.Chat = &ChatService{store: st, events: hub}
 	s.Agent = &AgentService{store: st, events: hub}
 	s.Workspace = &WorkspaceService{store: st}
+	s.Host = NewHostService(st, runtime, hub)
 	return s
 }
 

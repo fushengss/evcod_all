@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 import { ChevronLeft, ChevronRight, MessageSquare, PanelRightClose, PanelRightOpen, Plus, RefreshCw, Settings, TerminalSquare } from 'lucide-react';
 import { CoreApi } from './api';
 import { useAppStore } from './store';
@@ -11,7 +11,7 @@ import { TerminalView } from './components/TerminalView';
 import { ConversationView } from './components/ConversationView';
 import { RightPanel } from './components/RightPanel';
 import { SettingsPage } from './components/SettingsPage';
-import { FileEditorWorkspace } from './components/FileEditorWorkspace';
+import { HostWorkspace } from './components/HostWorkspace';
 import type { Conversation, GitFileStatus, Project, RpcEvent, TerminalPane, Worktree, WorkspaceTab } from './types';
 
 type Health = 'idle' | 'ok' | 'warn' | 'error';
@@ -24,11 +24,16 @@ function isWorkspaceDiffTab(tab?: WorkspaceTab): tab is WorkspaceTab {
   return Boolean(tab && (tab.kind === 'diff' || tab.kind === 'diff-staged' || tab.kind === 'diffViewer'));
 }
 
+const FileEditorWorkspace = lazy(() =>
+  import('./components/FileEditorWorkspace').then((module) => ({ default: module.FileEditorWorkspace })),
+);
+
 function App() {
   const {
     connections,
     activeCoreId,
     activeView,
+    workspaceScope,
     activeProjectId,
     activePaneId,
     activeConversationId,
@@ -80,8 +85,9 @@ function App() {
   const activeMode = activeEditorTab ? 'editor' : showChatControls ? (activePaneId ? activePaneView?.mode ?? fallbackMode : fallbackMode) : 'terminal';
   const paneConversationId = activePaneId ? activePaneView?.conversationId : undefined;
   const activeViewConversationId = activePaneId ? paneConversationId : activeConversationId;
-  const projectPanes = activeProjectId ? panes.filter((pane) => pane.projectId === activeProjectId) : panes;
   const isSettings = activeView === 'settings';
+  const isHostWorkspace = activeView === 'workspace' && workspaceScope === 'host';
+  const projectPanes = isHostWorkspace ? [] : activeProjectId ? panes.filter((pane) => pane.projectId === activeProjectId) : panes;
   const defaultRows = activeCore?.terminalRows ?? frontendSettings.terminalRows;
   const defaultCols = activeCore?.terminalCols ?? frontendSettings.terminalCols;
 
@@ -104,6 +110,15 @@ function App() {
       setConversations(conversationList);
       setStatus(`Connected · protocol ${String(system.protocolVersion ?? 1)}`);
       setHealth('ok');
+
+      if (workspaceScope === 'host') {
+        if (activeProjectId) setActiveProject(undefined);
+        setWorktrees([]);
+        setWorkspaceTabs([]);
+        setActiveWorktreeId(undefined);
+        setActivePane(undefined);
+        return;
+      }
 
       // Keep the active project valid even if it was deleted elsewhere.
       const projectId = projectList.some((project) => project.id === activeProjectId)
@@ -154,6 +169,7 @@ function App() {
     setActivePane,
     setActiveProject,
     setPaneConversation,
+    workspaceScope,
   ]);
 
   useEffect(() => {
@@ -223,6 +239,7 @@ function App() {
   const activePath = activeWorktree?.path ?? activeProject?.path ?? 'No project selected';
 
   const onWorktree = (id: string) => {
+    setActiveView('workspace');
     setActiveWorktreeId(id);
     setActivePane(undefined);
   };
@@ -478,6 +495,22 @@ function App() {
     />
   );
 
+  const titleName = isSettings ? 'Settings' : isHostWorkspace ? activeCore?.alias ?? 'Host' : activeProject?.name ?? 'evcod';
+  const titleMode = isSettings
+    ? 'Configuration'
+    : isHostWorkspace
+      ? 'Host'
+      : activeMode === 'editor'
+        ? 'Editor'
+        : activeMode === 'terminal'
+          ? 'Remote Terminal'
+          : 'Conversation';
+  const titlePath = isSettings
+    ? activeCore?.endpoint ?? 'No core selected'
+    : isHostWorkspace
+      ? activeCore?.endpoint ?? 'No core selected'
+      : activeEditorTab?.path ?? activePath;
+
   return (
     <main
       className={cx('samuxy-shell', railExpanded && 'rail-expanded', resizing && 'resizing', rightPanelCollapsed && 'panel-collapsed', isSettings && 'settings-view')}
@@ -489,11 +522,16 @@ function App() {
         api={api}
         activeCoreId={activeCoreId}
         activeProjectId={activeProjectId}
+        activeWorktreeId={activeWorktreeId}
         activeConversationId={activeViewConversationId}
         projects={projects}
+        worktrees={worktrees}
         conversations={conversations}
         showChatControls={showChatControls}
-        onCore={setActiveCore}
+        onCore={(id) => {
+          setActiveView('workspace');
+          setActiveCore(id);
+        }}
         onSettings={() => setActiveView('settings')}
         onToggleRail={() => setRailExpanded(!railExpanded)}
         onProject={(id) => {
@@ -501,6 +539,7 @@ function App() {
           setActiveProject(id);
           setActiveWorktreeId(undefined);
         }}
+        onWorktree={onWorktree}
         onConversation={(id) => void openConversation(id)}
         onNewChat={onNewChat}
         onDeleteProject={onDeleteProject}
@@ -519,18 +558,18 @@ function App() {
           </div>
           <div className="window-title">
             <span className={cx('health-dot', health)} title={status} />
-            <strong>{isSettings ? 'Settings' : activeProject?.name ?? 'evcod'}</strong>
+            <strong>{titleName}</strong>
             <span className="mode-label">
-              {isSettings ? 'Configuration' : activeMode === 'editor' ? 'Editor' : activeMode === 'terminal' ? 'Remote Terminal' : 'Conversation'}
+              {titleMode}
             </span>
-            <span className="title-path">{isSettings ? activeCore?.endpoint ?? 'No core selected' : activeEditorTab?.path ?? activePath}</span>
+            <span className="title-path">{titlePath}</span>
           </div>
           <div className="title-actions">
             {isSettings ? (
               <button className="ghost-sm" onClick={() => setActiveView('workspace')}>
                 <TerminalSquare size={13} /> Workspace
               </button>
-            ) : (
+            ) : isHostWorkspace ? null : (
               <div className="mode-toggle">
                 <button className={cx(activeMode === 'terminal' && 'selected')} onClick={() => void switchMode('terminal')}>
                   <TerminalSquare size={15} /> Terminal
@@ -549,7 +588,7 @@ function App() {
               <button className="ghost-icon active" title="Settings">
                 <Settings size={15} />
               </button>
-            ) : (
+            ) : isHostWorkspace ? null : (
               <button
                 className="ghost-icon"
                 onClick={() => setRightPanelCollapsed(!rightPanelCollapsed)}
@@ -566,6 +605,12 @@ function App() {
             <span>Frontend</span>
             <span>Core connections</span>
             <span>Runtime inspection</span>
+          </div>
+        ) : isHostWorkspace ? (
+          <div className="host-strip">
+            <span>主机</span>
+            <span>{activeCore?.alias ?? 'No core'}</span>
+            <span>History 7d / 1m 5m 30m</span>
           </div>
         ) : (
           <WorkspaceStrip
@@ -598,6 +643,12 @@ function App() {
           <div className="content-row settings-content-row">
             <SettingsPage api={api} activeCoreId={activeCoreId} onCore={setActiveCore} onRefresh={refresh} />
           </div>
+        ) : isHostWorkspace ? (
+          <div className="content-row host-content-row">
+            <section className="workspace-area host-workspace-area" aria-label="Host">
+              <HostWorkspace api={api} core={activeCore} status={status} />
+            </section>
+          </div>
         ) : (
         <div className="content-row">
           <section className="workspace-area" aria-label="Workspace">
@@ -619,14 +670,16 @@ function App() {
             />
             <div className="workspace-body">
               {activeMode === 'editor' ? (
-                <FileEditorWorkspace
-                  api={api}
-                  projectId={activeProjectId}
-                  worktreeId={activeWorktreeId}
-                  tab={activeEditorTab}
-                  onRefresh={refresh}
-                  onClose={closeWorkspaceTab}
-                />
+                <Suspense fallback={<div className="workspace-empty"><div className="empty-state small"><span>Loading editor...</span></div></div>}>
+                  <FileEditorWorkspace
+                    api={api}
+                    projectId={activeProjectId}
+                    worktreeId={activeWorktreeId}
+                    tab={activeEditorTab}
+                    onRefresh={refresh}
+                    onClose={closeWorkspaceTab}
+                  />
+                </Suspense>
               ) : activePaneId ? (
                 activeMode === 'terminal' ? (
                   <TerminalView
