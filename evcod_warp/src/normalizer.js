@@ -1,3 +1,5 @@
+import { buildToolPayload } from './tool-detail.js';
+
 export function normalizeClaudeEvent(event) {
   if (event.type === 'assistant' && event.message?.content) {
     return flattenClaudeContent(event.message.content);
@@ -29,14 +31,21 @@ function flattenClaudeContent(blocks) {
         kind: 'tool_call',
         content: block.name ?? 'tool',
         status: 'running',
-        payload: { toolCallId: block.id, toolName: block.name, input: block.input },
+        payload: buildToolPayload({ toolCallId: block.id, toolName: block.name, input: block.input, status: 'running', payload: block }),
       });
     } else if (block.type === 'tool_result') {
+      const content = typeof block.content === 'string' ? block.content : JSON.stringify(block.content ?? '');
       out.push({
         kind: 'tool_result',
-        content: typeof block.content === 'string' ? block.content : JSON.stringify(block.content ?? ''),
+        content,
         status: block.is_error ? 'failed' : 'completed',
-        payload: { toolCallId: block.tool_use_id, isError: block.is_error },
+        payload: buildToolPayload({
+          toolCallId: block.tool_use_id,
+          output: block.is_error ? undefined : content,
+          error: block.is_error ? content : undefined,
+          status: block.is_error ? 'failed' : 'completed',
+          payload: { ...block, isError: block.is_error },
+        }),
       });
     }
   }
@@ -135,18 +144,32 @@ export function normalizeCodexTranscriptLine(line) {
           kind: 'tool_call',
           content: payload.name ?? type,
           status: payload.status === 'completed' ? 'completed' : 'running',
-          payload: { ...payload, toolCallId: payload.call_id, toolName: payload.name ?? type, input },
+          payload: buildToolPayload({
+            toolCallId: payload.call_id,
+            toolName: payload.name ?? type,
+            input,
+            status: payload.status === 'completed' ? 'completed' : 'running',
+            payload,
+          }),
           key: `codex:tool_call:${payload.call_id ?? line.timestamp ?? payload.name ?? ''}`,
         },
       ];
     }
     if (type === 'function_call_output' || type === 'custom_tool_call_output' || type === 'tool_search_output') {
+      const output = stringifyContent(payload.output ?? payload.tools ?? payload.execution ?? '');
+      const failed = payload.status === 'failed' || payload.status === 'error';
       return [
         {
           kind: 'tool_result',
-          content: stringifyContent(payload.output ?? payload.tools ?? payload.execution ?? ''),
-          status: payload.status === 'failed' || payload.status === 'error' ? 'failed' : 'completed',
-          payload: { ...payload, toolCallId: payload.call_id },
+          content: output,
+          status: failed ? 'failed' : 'completed',
+          payload: buildToolPayload({
+            toolCallId: payload.call_id,
+            output: failed ? undefined : output,
+            error: failed ? output : undefined,
+            status: failed ? 'failed' : 'completed',
+            payload,
+          }),
           key: `codex:tool_result:${payload.call_id ?? line.timestamp ?? ''}`,
         },
       ];
@@ -208,7 +231,7 @@ export function normalizeQwenTranscriptLine(line) {
           kind: 'tool_call',
           content: call.name ?? 'tool',
           status: 'running',
-          payload: { toolCallId: call.id, toolName: call.name, input: call.args, raw: call },
+          payload: buildToolPayload({ toolCallId: call.id, toolName: call.name, input: call.args, status: 'running', payload: { raw: call } }),
           key: `qwen:tool_call:${call.id ?? line.uuid ?? line.timestamp ?? call.name ?? ''}`,
         });
       }
@@ -226,7 +249,13 @@ export function normalizeQwenTranscriptLine(line) {
         kind: 'tool_result',
         content: stringifyContent(response.response?.output ?? response.response ?? ''),
         status: 'completed',
-        payload: { toolCallId: response.id, toolName: response.name, output: response.response, raw: response },
+        payload: buildToolPayload({
+          toolCallId: response.id,
+          toolName: response.name,
+          output: response.response,
+          status: 'completed',
+          payload: { raw: response },
+        }),
         key: `qwen:tool_result:${response.id ?? line.uuid ?? line.timestamp ?? ''}`,
       });
     }
@@ -263,17 +292,24 @@ export function normalizeGeminiTranscriptMessage(message) {
             kind: 'tool_call',
             content: call.name ?? 'tool',
             status: 'running',
-            payload: { toolCallId: call.id ?? call.name, toolName: call.name, input: call.args, raw: call },
+            payload: buildToolPayload({ toolCallId: call.id ?? call.name, toolName: call.name, input: call.args, status: 'running', payload: { raw: call } }),
             key: `gemini:tool_call:${call.id ?? call.name ?? message.id ?? ''}`,
           });
         }
         if (part.functionResponse) {
           const response = part.functionResponse;
+          const output = stringifyContent(response.response?.output ?? response.response ?? '');
           out.push({
             kind: 'tool_result',
-            content: stringifyContent(response.response?.output ?? response.response ?? ''),
+            content: output,
             status: 'completed',
-            payload: { toolCallId: response.id ?? response.name, toolName: response.name, output: response.response, raw: response },
+            payload: buildToolPayload({
+              toolCallId: response.id ?? response.name,
+              toolName: response.name,
+              output: response.response ?? output,
+              status: 'completed',
+              payload: { raw: response },
+            }),
             key: `gemini:tool_result:${response.id ?? response.name ?? message.id ?? ''}`,
           });
         }
@@ -316,10 +352,35 @@ export function normalizeAcpNotification(frame) {
     return [{ kind: 'text', content: String(text ?? ''), status: 'streaming', payload: frame }];
   }
   if (kind === 'tool_call' || kind === 'toolCall') {
-    return [{ kind: 'tool_call', content: String(update.name ?? 'tool'), status: update.status ?? 'running', payload: update }];
+    return [{
+      kind: 'tool_call',
+      content: String(update.name ?? 'tool'),
+      status: update.status ?? 'running',
+      payload: buildToolPayload({
+        toolCallId: update.toolCallId ?? update.tool_call_id ?? update.callId ?? update.call_id ?? update.id,
+        toolName: update.name ?? update.toolName,
+        input: update.input ?? update.arguments ?? update.params,
+        status: update.status ?? 'running',
+        payload: update,
+      }),
+    }];
   }
   if (kind === 'tool_result' || kind === 'toolResult') {
-    return [{ kind: 'tool_result', content: String(update.content ?? ''), status: update.status ?? 'completed', payload: update }];
+    const content = String(update.content ?? update.output ?? update.result ?? '');
+    const failed = update.status === 'failed' || update.status === 'error';
+    return [{
+      kind: 'tool_result',
+      content,
+      status: failed ? 'failed' : update.status ?? 'completed',
+      payload: buildToolPayload({
+        toolCallId: update.toolCallId ?? update.tool_call_id ?? update.callId ?? update.call_id ?? update.id,
+        toolName: update.name ?? update.toolName,
+        output: failed ? undefined : (update.output ?? update.result ?? content),
+        error: failed ? update.error ?? content : update.error,
+        status: failed ? 'failed' : update.status ?? 'completed',
+        payload: update,
+      }),
+    }];
   }
   if (kind === 'usage') {
     return [{ kind: 'usage', status: 'completed', payload: update }];
@@ -340,10 +401,35 @@ export function normalizeCodexEvent(event) {
     return [{ kind: 'reasoning', content: String(payload.text ?? payload.reasoning ?? ''), status: 'streaming', payload }];
   }
   if (type === 'tool_call') {
-    return [{ kind: 'tool_call', content: String(payload.name ?? 'tool'), status: payload.status ?? 'running', payload }];
+    return [{
+      kind: 'tool_call',
+      content: String(payload.name ?? 'tool'),
+      status: payload.status ?? 'running',
+      payload: buildToolPayload({
+        toolCallId: payload.toolCallId ?? payload.tool_call_id ?? payload.callId ?? payload.call_id ?? payload.id,
+        toolName: payload.name ?? payload.toolName,
+        input: payload.input ?? payload.arguments ?? payload.params,
+        status: payload.status ?? 'running',
+        payload,
+      }),
+    }];
   }
   if (type === 'tool_result') {
-    return [{ kind: 'tool_result', content: String(payload.output ?? payload.content ?? ''), status: payload.status ?? 'completed', payload }];
+    const content = String(payload.output ?? payload.content ?? '');
+    const failed = payload.status === 'failed' || payload.status === 'error';
+    return [{
+      kind: 'tool_result',
+      content,
+      status: failed ? 'failed' : payload.status ?? 'completed',
+      payload: buildToolPayload({
+        toolCallId: payload.toolCallId ?? payload.tool_call_id ?? payload.callId ?? payload.call_id ?? payload.id,
+        toolName: payload.name ?? payload.toolName,
+        output: failed ? undefined : (payload.output ?? payload.content ?? content),
+        error: failed ? payload.error ?? content : payload.error,
+        status: failed ? 'failed' : payload.status ?? 'completed',
+        payload,
+      }),
+    }];
   }
   if (type === 'token_usage' || type === 'usage') {
     return [{ kind: 'usage', status: 'completed', payload }];

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { ChevronLeft, ChevronRight, MessageSquare, PanelRightClose, PanelRightOpen, Plus, RefreshCw, Settings, TerminalSquare } from 'lucide-react';
 import { CoreApi } from './api';
 import { useAppStore } from './store';
-import { cx } from './lib';
+import { basename, cx } from './lib';
 import { toast, toastError, FeedbackHost } from './feedback';
 import { Sidebar } from './components/Sidebar';
 import { WorkspaceStrip } from './components/WorkspaceStrip';
@@ -11,9 +11,18 @@ import { TerminalView } from './components/TerminalView';
 import { ConversationView } from './components/ConversationView';
 import { RightPanel } from './components/RightPanel';
 import { SettingsPage } from './components/SettingsPage';
-import type { Conversation, Project, RpcEvent, TerminalPane, Worktree, WorkspaceTab } from './types';
+import { FileEditorWorkspace } from './components/FileEditorWorkspace';
+import type { Conversation, GitFileStatus, Project, RpcEvent, TerminalPane, Worktree, WorkspaceTab } from './types';
 
 type Health = 'idle' | 'ok' | 'warn' | 'error';
+
+function isWorkspaceDocumentTab(tab?: WorkspaceTab): tab is WorkspaceTab {
+  return Boolean(tab && (tab.kind === 'editor' || tab.kind === 'diff' || tab.kind === 'diff-staged' || tab.kind === 'diffViewer'));
+}
+
+function isWorkspaceDiffTab(tab?: WorkspaceTab): tab is WorkspaceTab {
+  return Boolean(tab && (tab.kind === 'diff' || tab.kind === 'diff-staged' || tab.kind === 'diffViewer'));
+}
 
 function App() {
   const {
@@ -59,9 +68,16 @@ function App() {
   const [resizing, setResizing] = useState(false);
   const terminalClearRef = useRef<(() => void) | null>(null);
 
+  const activeWorkspaceTab = workspaceTabs.find((tab) => tab.active);
+  const activeEditorTab = isWorkspaceDocumentTab(activeWorkspaceTab) ? activeWorkspaceTab : undefined;
+  const documentTabs = workspaceTabs.filter(isWorkspaceDocumentTab);
+  const activeFilePath = activeEditorTab?.kind === 'editor' ? activeEditorTab.path : undefined;
+  const activeDiffPath = isWorkspaceDiffTab(activeEditorTab) ? activeEditorTab.path : undefined;
+  const activeDiffStaged = activeEditorTab?.kind === 'diff-staged';
   const showChatControls = frontendSettings.showChatControls;
   const activePaneView = activePaneId ? paneViews[activePaneId] : undefined;
-  const activeMode = showChatControls ? (activePaneId ? activePaneView?.mode ?? mode : mode) : 'terminal';
+  const fallbackMode = mode === 'editor' ? 'terminal' : mode;
+  const activeMode = activeEditorTab ? 'editor' : showChatControls ? (activePaneId ? activePaneView?.mode ?? fallbackMode : fallbackMode) : 'terminal';
   const paneConversationId = activePaneId ? activePaneView?.conversationId : undefined;
   const activeViewConversationId = activePaneId ? paneConversationId : activeConversationId;
   const projectPanes = activeProjectId ? panes.filter((pane) => pane.projectId === activeProjectId) : panes;
@@ -211,18 +227,132 @@ function App() {
     setActivePane(undefined);
   };
 
+  const clearActiveWorkspaceTab = useCallback(() => {
+    const tab = workspaceTabs.find((item) => item.active);
+    if (!tab) return;
+    setWorkspaceTabs((items) => items.map((item) => (item.id === tab.id ? { ...item, active: false } : item)));
+    if (api) {
+      void api.updateWorkspaceTab(tab.id, { active: false }).then(refresh).catch((error) => toastError(error));
+    }
+  }, [api, refresh, workspaceTabs]);
+
   const onActivateTab = (tab: WorkspaceTab) => {
     if (api) void api.updateWorkspaceTab(tab.id, { active: true }).then(refresh).catch((error) => toastError(error));
-    if (tab.kind === 'vcs') setRightPanel('git');
-    else if (tab.kind === 'editor') setRightPanel('files');
-    else setMode('terminal');
+    if (tab.kind === 'vcs') {
+      setRightPanel('git');
+      setMode('terminal');
+    } else if (isWorkspaceDocumentTab(tab)) {
+      setRightPanel(isWorkspaceDiffTab(tab) ? 'git' : 'files');
+      setMode('editor');
+    } else {
+      setMode('terminal');
+    }
   };
 
-  const switchMode = (nextMode: 'terminal' | 'conversation') => {
+  const activatePane = (id: string) => {
+    clearActiveWorkspaceTab();
+    setActivePane(id);
+  };
+
+  const switchMode = async (nextMode: 'terminal' | 'conversation') => {
     if (nextMode === 'conversation' && !showChatControls) return;
+    if (activeEditorTab) clearActiveWorkspaceTab();
     if (activePaneId) setPaneMode(activePaneId, nextMode);
     else setMode(nextMode);
   };
+
+  async function openFileInWorkspace(path: string) {
+    if (!api || !activeProjectId) {
+      toast('Connect a core first', 'error');
+      return;
+    }
+    const existing = workspaceTabs.find((tab) => tab.kind === 'editor' && tab.path === path);
+    try {
+      if (existing) {
+        await api.updateWorkspaceTab(existing.id, { active: true, title: basename(path) });
+      } else {
+        await api.createWorkspaceTab(activeProjectId, 'editor', basename(path), path, activeWorktreeId);
+      }
+      setMode('editor');
+      setRightPanel('files');
+      await refresh();
+    } catch (error) {
+      toastError(error, 'Could not open file');
+    }
+  }
+
+  async function openDiffInWorkspace(file: GitFileStatus) {
+    if (!api || !activeProjectId) {
+      toast('Connect a core first', 'error');
+      return;
+    }
+    const kind = file.staged ? 'diff-staged' : 'diff';
+    const title = `${basename(file.path)} ${file.staged ? '(Index)' : '(Working Tree)'}`;
+    const existing = workspaceTabs.find((tab) => tab.kind === kind && tab.path === file.path);
+    try {
+      if (existing) {
+        await api.updateWorkspaceTab(existing.id, { active: true, title });
+      } else {
+        await api.createWorkspaceTab(activeProjectId, kind, title, file.path, activeWorktreeId);
+      }
+      setMode('editor');
+      setRightPanel('git');
+      await refresh();
+    } catch (error) {
+      toastError(error, 'Could not open diff');
+    }
+  }
+
+  async function closeWorkspaceTab(tab: WorkspaceTab) {
+    if (!api) return;
+    try {
+      const remaining = workspaceTabs.filter((item) => item.id !== tab.id && isWorkspaceDocumentTab(item));
+      const next = remaining[remaining.length - 1];
+      await api.deleteWorkspaceTab(tab.id);
+      if (tab.active && next) {
+        await api.updateWorkspaceTab(next.id, { active: true });
+        setMode('editor');
+      } else if (tab.active) {
+        setMode('terminal');
+      }
+      await refresh();
+    } catch (error) {
+      toastError(error, 'Could not close tab');
+    }
+  }
+
+  async function openGitReview(diff: string, branch: string, targetBranch?: string) {
+    if (!api || !activeProjectId) {
+      toast('Connect a core first', 'error');
+      return;
+    }
+    if (!showChatControls) {
+      toast('Chat controls are disabled', 'info');
+      return;
+    }
+    try {
+      let paneId = activePaneId;
+      if (!paneId) {
+        const pane = await api.createPane(activeProjectId, defaultRows, defaultCols);
+        paneId = pane.id;
+      }
+      const title = `Git review: ${activeProject?.name ?? branch}`;
+      const conversation = await api.createConversation(activeProjectId, title);
+      const compareText = targetBranch && targetBranch !== branch ? `Target branch: ${targetBranch}\n` : '';
+      await api.sendMessage(
+        conversation.id,
+        `Please review this Git diff and focus on bugs, regressions, risky behavior, and missing tests.\nCurrent branch: ${branch}\n${compareText}\n\`\`\`diff\n${diff}\n\`\`\``,
+      );
+      clearActiveWorkspaceTab();
+      setActivePane(paneId);
+      setPaneConversation(paneId, conversation.id);
+      setPaneMode(paneId, 'conversation');
+      setActiveConversation(conversation.id);
+      await refresh();
+    } catch (error) {
+      toastError(error, 'Could not start review');
+    }
+  }
 
   async function openConversation(id: string) {
     if (!showChatControls) return;
@@ -293,6 +423,7 @@ function App() {
     }
     try {
       const pane = await api.createPane(activeProjectId, defaultRows, defaultCols);
+      clearActiveWorkspaceTab();
       setActivePane(pane.id);
       setPaneMode(pane.id, 'terminal');
       await refresh();
@@ -342,6 +473,7 @@ function App() {
       onPane={setActivePane}
       onPaneConversation={setPaneConversation}
       onPaneMode={setPaneMode}
+      onOpenFile={(path) => void openFileInWorkspace(path)}
       onRefresh={refresh}
     />
   );
@@ -388,8 +520,10 @@ function App() {
           <div className="window-title">
             <span className={cx('health-dot', health)} title={status} />
             <strong>{isSettings ? 'Settings' : activeProject?.name ?? 'evcod'}</strong>
-            <span className="mode-label">{isSettings ? 'Configuration' : activeMode === 'terminal' ? 'Remote Terminal' : 'Conversation'}</span>
-            <span className="title-path">{isSettings ? activeCore?.endpoint ?? 'No core selected' : activePath}</span>
+            <span className="mode-label">
+              {isSettings ? 'Configuration' : activeMode === 'editor' ? 'Editor' : activeMode === 'terminal' ? 'Remote Terminal' : 'Conversation'}
+            </span>
+            <span className="title-path">{isSettings ? activeCore?.endpoint ?? 'No core selected' : activeEditorTab?.path ?? activePath}</span>
           </div>
           <div className="title-actions">
             {isSettings ? (
@@ -398,11 +532,11 @@ function App() {
               </button>
             ) : (
               <div className="mode-toggle">
-                <button className={cx(activeMode === 'terminal' && 'selected')} onClick={() => switchMode('terminal')}>
+                <button className={cx(activeMode === 'terminal' && 'selected')} onClick={() => void switchMode('terminal')}>
                   <TerminalSquare size={15} /> Terminal
                 </button>
                 {showChatControls ? (
-                  <button className={cx(activeMode === 'conversation' && 'selected')} onClick={() => switchMode('conversation')}>
+                  <button className={cx(activeMode === 'conversation' && 'selected')} onClick={() => void switchMode('conversation')}>
                     <MessageSquare size={15} /> Chat
                   </button>
                 ) : null}
@@ -440,9 +574,11 @@ function App() {
             projectPath={activeProject?.path}
             worktrees={worktrees}
             activeWorktreeId={activeWorktreeId}
-            tabs={workspaceTabs}
             onWorktree={onWorktree}
-            onActivateTab={onActivateTab}
+            onOpenGit={() => {
+              setRightPanel('git');
+              setRightPanelCollapsed(false);
+            }}
             onRefresh={refresh}
           />
         )}
@@ -468,17 +604,30 @@ function App() {
             <PaneTabs
               panes={projectPanes}
               activePaneId={activePaneId}
+              workspaceTabs={documentTabs}
+              activeWorkspaceTab={activeEditorTab}
               paneViews={paneViews}
-              globalMode={mode}
+              globalMode={mode === 'editor' ? 'terminal' : mode}
               showChatControls={showChatControls}
-              onActivate={setActivePane}
+              onActivate={activatePane}
+              onActivateWorkspaceTab={onActivateTab}
               onSetMode={setPaneMode}
               onNew={newPane}
               onClose={closePane}
+              onCloseWorkspaceTab={closeWorkspaceTab}
               onClear={() => terminalClearRef.current?.()}
             />
             <div className="workspace-body">
-              {activePaneId ? (
+              {activeMode === 'editor' ? (
+                <FileEditorWorkspace
+                  api={api}
+                  projectId={activeProjectId}
+                  worktreeId={activeWorktreeId}
+                  tab={activeEditorTab}
+                  onRefresh={refresh}
+                  onClose={closeWorkspaceTab}
+                />
+              ) : activePaneId ? (
                 activeMode === 'terminal' ? (
                   <TerminalView
                     api={api}
@@ -531,9 +680,16 @@ function App() {
                 api={api}
                 activeProjectId={activeProjectId}
                 activeWorktreeId={activeWorktreeId}
+                repoName={activeWorktree?.name ?? activeProject?.name}
                 events={events}
                 panel={rightPanel}
                 onPanel={setRightPanel}
+                activeFilePath={activeFilePath}
+                activeDiffPath={activeDiffPath}
+                activeDiffStaged={activeDiffStaged}
+                onOpenFile={openFileInWorkspace}
+                onOpenDiff={openDiffInWorkspace}
+                onReviewChanges={openGitReview}
                 onClearEvents={() => setEvents([])}
                 onRefresh={refresh}
               />

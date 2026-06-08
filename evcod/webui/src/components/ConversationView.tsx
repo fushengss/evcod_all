@@ -20,8 +20,10 @@ import { cx, diffLineKind, formatTime } from '../lib';
 import { useAppStore } from '../store';
 import { toast, toastError } from '../feedback';
 import { Markdown } from '../markdown';
+import { chatMessagesToStreamItems } from '../chat/chatStreamAdapter';
 import { compactJson, isThinkingMessage, parseThinking, parseTool, parseUsage } from '../messageParts';
 import type { AgentSession, ChatMessage, RpcEvent } from '../types';
+import { ChatStreamView } from './chat/ChatStreamView';
 
 const AGENTS = ['claude', 'opencode', 'codex', 'gemini', 'qwen'];
 // Free, no-auth opencode-hosted models so the chat works out of the box; the
@@ -44,6 +46,7 @@ export function ConversationView(props: {
   onPane: (id?: string) => void;
   onPaneConversation?: (paneId: string, conversationId?: string) => void;
   onPaneMode?: (paneId: string, mode: 'terminal' | 'conversation') => void;
+  onOpenFile?: (path: string) => void;
   onRefresh: () => Promise<void>;
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -60,6 +63,7 @@ export function ConversationView(props: {
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
 
   useEffect(() => {
     if (!props.api || !props.conversationId) {
@@ -126,12 +130,19 @@ export function ConversationView(props: {
     }
   }, [props.events, props.conversationId]);
 
-  // Pair tool_call + tool_result into one card and keep all other messages inline.
-  const items = useMemo(() => groupMessages(messages), [messages]);
+  const items = useMemo(() => chatMessagesToStreamItems(messages), [messages]);
 
   useEffect(() => {
-    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: 'smooth' });
+    if (stickToBottomRef.current) {
+      listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: 'smooth' });
+    }
   }, [items]);
+
+  function onMessageScroll() {
+    const node = listRef.current;
+    if (!node) return;
+    stickToBottomRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 96;
+  }
 
   async function ensureConversation() {
     if (!props.api) return undefined;
@@ -267,7 +278,7 @@ export function ConversationView(props: {
         </div>
       </div>
 
-      <div className="messages" ref={listRef}>
+      <div className="messages" ref={listRef} onScroll={onMessageScroll}>
         {items.length === 0 ? (
           <div className="empty-state">
             <Sparkles size={28} />
@@ -275,13 +286,7 @@ export function ConversationView(props: {
             <small className="muted">{session ? statusText : 'Start an agent session'}</small>
           </div>
         ) : (
-          items.map((item) =>
-            item.type === 'tool' ? (
-              <ToolCard key={item.id} call={item.call} result={item.result} />
-            ) : (
-              <MessageCard message={item.message} key={item.message.id} />
-            ),
-          )
+          <ChatStreamView items={items} onOpenFile={props.onOpenFile} />
         )}
       </div>
       <div className={cx('composer', lockedByTerminal && 'locked')}>

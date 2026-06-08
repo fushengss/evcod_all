@@ -19,6 +19,8 @@ test('normalizes Claude stream-json assistant blocks', () => {
   assert.equal(messages[0].content, 'hello');
   assert.equal(messages[1].kind, 'tool_call');
   assert.equal(messages[1].payload.toolCallId, 't1');
+  assert.equal(messages[1].payload.toolDetail.type, 'read');
+  assert.equal(messages[1].payload.toolDetail.filePath, 'a');
 });
 
 test('normalizes ACP notifications', () => {
@@ -49,6 +51,8 @@ test('normalizes Codex events', () => {
   const messages = normalizeCodexEvent({ type: 'tool_result', output: 'done', status: 'completed' });
   assert.equal(messages[0].kind, 'tool_result');
   assert.equal(messages[0].content, 'done');
+  assert.equal(messages[0].payload.toolDetail.type, 'unknown');
+  assert.equal(messages[0].payload.toolDetail.output, 'done');
 });
 
 test('normalizes Claude transcript assistant, tool result, and usage records', () => {
@@ -74,6 +78,8 @@ test('normalizes Claude transcript assistant, tool result, and usage records', (
   assert.deepEqual(assistant.map((message) => message.kind), ['reasoning', 'tool_call', 'text']);
   assert.equal(assistant[0].status, 'completed');
   assert.equal(assistant[1].payload.toolCallId, 'tool-1');
+  assert.equal(assistant[1].payload.toolDetail.type, 'write');
+  assert.equal(assistant[1].payload.toolDetail.filePath, 'hello.txt');
 
   const toolResult = normalizeClaudeTranscriptLine({
     type: 'user',
@@ -81,6 +87,7 @@ test('normalizes Claude transcript assistant, tool result, and usage records', (
   });
   assert.equal(toolResult[0].kind, 'tool_result');
   assert.equal(toolResult[0].payload.toolCallId, 'tool-1');
+  assert.equal(toolResult[0].payload.toolDetail.type, 'unknown');
 
   const usage = normalizeClaudeTranscriptLine({ type: 'result', uuid: 'r1', usage: { input_tokens: 1, output_tokens: 2 } });
   assert.equal(usage[0].kind, 'usage');
@@ -111,6 +118,8 @@ test('normalizes Codex rollout transcript records', () => {
   });
   assert.equal(call[0].kind, 'tool_call');
   assert.deepEqual(call[0].payload.input, { cmd: 'pwd' });
+  assert.equal(call[0].payload.toolDetail.type, 'shell');
+  assert.equal(call[0].payload.toolDetail.command, 'pwd');
 
   const result = normalizeCodexTranscriptLine({
     type: 'response_item',
@@ -118,6 +127,7 @@ test('normalizes Codex rollout transcript records', () => {
   });
   assert.equal(result[0].kind, 'tool_result');
   assert.equal(result[0].payload.toolCallId, 'call-1');
+  assert.equal(result[0].payload.toolDetail.output, 'ok');
 
   const complete = normalizeCodexTranscriptLine({ type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } });
   assert.equal(complete[0].finalizesTurn, true);
@@ -135,6 +145,8 @@ test('normalizes Qwen transcript records', () => {
   });
   assert.deepEqual(messages.map((message) => message.kind), ['text', 'tool_call', 'usage']);
   assert.equal(messages[1].payload.toolName, 'read_file');
+  assert.equal(messages[1].payload.toolDetail.type, 'read');
+  assert.equal(messages[1].payload.toolDetail.filePath, 'a.txt');
   assert.equal(messages[2].finalizesTurn, true);
 
   const result = normalizeQwenTranscriptLine({
@@ -143,6 +155,7 @@ test('normalizes Qwen transcript records', () => {
   });
   assert.equal(result[0].kind, 'tool_result');
   assert.equal(result[0].content, 'body');
+  assert.equal(result[0].payload.toolDetail.content, 'body');
 });
 
 test('normalizes Gemini chat-file messages', () => {
@@ -157,4 +170,12 @@ test('normalizes Gemini chat-file messages', () => {
   assert.deepEqual(messages.map((message) => message.kind), ['reasoning', 'text', 'usage']);
   assert.equal(messages[0].content, 'plan\ninspect');
   assert.equal(messages[2].finalizesTurn, true);
+
+  const toolMessages = normalizeGeminiTranscriptMessage({
+    id: 'm2',
+    type: 'gemini',
+    content: [{ functionCall: { id: 'tool-1', name: 'web_fetch', args: { url: 'https://example.test' } } }],
+  });
+  assert.equal(toolMessages[0].payload.toolDetail.type, 'fetch');
+  assert.equal(toolMessages[0].payload.toolDetail.url, 'https://example.test');
 });

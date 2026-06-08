@@ -207,10 +207,11 @@ try {
 
   await page.getByRole('button', { name: 'Sync' }).click();
   await page.getByRole('button', { name: /Parser fixture/ }).click();
-  await page.getByText('Thinking').first().waitFor();
-  await page.getByText('ReadFile').first().waitFor();
-  await page.getByText('Input').first().waitFor();
-  await page.getByText('Output').first().waitFor();
+  await page.getByText('Thought complete').first().waitFor();
+  await page.locator('.stream-badge.tool', { hasText: 'ReadFile' }).first().click();
+  await page.locator('.tool-detail-path', { hasText: 'README.md' }).first().waitFor();
+  await page.locator('.tool-detail-section', { hasText: 'Content' }).first().waitFor();
+  await page.getByText('file body').first().waitFor();
   await page.getByText('5 tokens').first().waitFor();
 
   if (pageErrors.length > 0) throw new Error(`Browser page errors: ${pageErrors.join('; ')}`);
