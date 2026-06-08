@@ -1,4 +1,5 @@
 import type {
+  AgentCatalog,
   AgentSession,
   ChatMessage,
   CoreConnection,
@@ -350,6 +351,10 @@ export class CoreApi {
     if (conversationId) params.set('conversationId', conversationId);
     const query = params.toString();
     return this.request<AgentSession[]>(`/api/agent/sessions${query ? `?${query}` : ''}`);
+  }
+
+  agentCatalog() {
+    return this.request<AgentCatalog>('/api/agent/catalog');
   }
 
   bindAgentSession(input: { conversationId: string; paneId?: string; agentType: string }) {

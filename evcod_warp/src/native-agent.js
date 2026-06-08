@@ -18,13 +18,14 @@ const DEFAULT_INPUT_READY_DELAY_MS = 800;
 // mirrors durable transcript records into evcod chat and forwards web prompts
 // by typing into the same pane PTY.
 export class NativeAgentController {
-  constructor({ core, conversationId, paneId, agentType, projectPath, projectId, homeDir = homedir(), env = process.env, spawnImpl = spawn }) {
+  constructor({ core, conversationId, paneId, agentType, projectPath, projectId, model, homeDir = homedir(), env = process.env, spawnImpl = spawn }) {
     this.core = core;
     this.conversationId = conversationId;
     this.paneId = paneId;
     this.agentType = agentType;
     this.projectPath = projectPath;
     this.projectId = projectId;
+    this.model = model;
     this.homeDir = homeDir;
     this.env = env;
     this.spawnImpl = spawnImpl;
@@ -47,7 +48,7 @@ export class NativeAgentController {
   }
 
   async start() {
-    const agentConfig = getAgentConfig(this.agentType, this.projectPath, { homeDir: this.homeDir, env: this.env });
+    const agentConfig = getAgentConfig(this.agentType, this.projectPath, { homeDir: this.homeDir, env: this.env, model: this.model });
     if (!agentConfig) throw new Error(`Unknown agent type: ${this.agentType}`);
 
     this.agentConfig = agentConfig;
@@ -396,15 +397,16 @@ export class NativeAgentController {
   }
 }
 
-export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), env = process.env } = {}) {
+export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), env = process.env, model } = {}) {
   const encodedPath = encodeProjectPath(projectPath);
+  const modelArgs = nativeModelArgs(agentType, model);
 
   switch (agentType) {
     case 'claude': {
       const transcriptDir = join(homeDir, '.claude', 'projects', encodedPath);
       return {
         command: env.EVCOD_CLAUDE_BIN ?? env.CLAUDE_BIN ?? 'claude',
-        args: ['--dangerously-skip-permissions', '--add-dir', projectPath],
+        args: ['--dangerously-skip-permissions', ...modelArgs, '--add-dir', projectPath],
         ensureDirs: [transcriptDir],
         searchRoots: [{ dir: transcriptDir, recursive: false }],
         extensions: ['.jsonl'],
@@ -419,7 +421,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
       const transcriptDir = join(homeDir, '.codex', 'sessions');
       return {
         command: env.EVCOD_CODEX_BIN ?? env.CODEX_BIN ?? 'codex',
-        args: [],
+        args: modelArgs,
         ensureDirs: [transcriptDir],
         searchRoots: [{ dir: transcriptDir, recursive: true }],
         extensions: ['.jsonl'],
@@ -436,7 +438,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
       const projectChatDir = join(geminiRoot, 'tmp', slug, 'chats');
       return {
         command: env.EVCOD_GEMINI_BIN ?? env.GEMINI_BIN ?? 'gemini',
-        args: [],
+        args: modelArgs,
         ensureDirs: [projectChatDir],
         searchRoots: [
           { dir: projectChatDir, recursive: false },
@@ -454,7 +456,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
       const transcriptDir = join(homeDir, '.qwen', 'projects', encodedPath, 'chats');
       return {
         command: env.EVCOD_QWEN_BIN ?? env.QWEN_BIN ?? 'qwen',
-        args: [],
+        args: modelArgs,
         ensureDirs: [transcriptDir],
         searchRoots: [{ dir: transcriptDir, recursive: false }],
         extensions: ['.jsonl'],
@@ -467,6 +469,20 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
 
     default:
       return null;
+  }
+}
+
+function nativeModelArgs(agentType, model) {
+  const trimmed = String(model ?? '').trim();
+  if (!trimmed) return [];
+  switch (agentType) {
+    case 'claude':
+    case 'codex':
+    case 'gemini':
+    case 'qwen':
+      return ['--model', trimmed];
+    default:
+      return [];
   }
 }
 

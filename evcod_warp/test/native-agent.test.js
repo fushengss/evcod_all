@@ -33,6 +33,18 @@ test('resolves native agent transcript locations and parsers', async () => {
   assert(qwen.searchRoots[0].dir.endsWith(join(encodeProjectPath(projectPath), 'chats')));
 });
 
+test('passes selected model to native agent command args', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = resolve('evcod_warp');
+
+  const claude = getAgentConfig('claude', projectPath, { homeDir, model: 'claude-sonnet-4-6' });
+  assert(claude.args.includes('--model'));
+  assert(claude.args.includes('claude-sonnet-4-6'));
+
+  const codex = getAgentConfig('codex', projectPath, { homeDir, model: 'gpt-5-codex' });
+  assert.deepEqual(codex.args, ['--model', 'gpt-5-codex']);
+});
+
 test('discovers a new transcript, mirrors messages, and completes pending turn', async () => {
   const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
   const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));

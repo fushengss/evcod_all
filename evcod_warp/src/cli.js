@@ -110,6 +110,7 @@ async function runNativeAgent(core, agentType, options) {
     paneId: options.paneId ?? process.env.EVCOD_PANE_ID,
     agentType,
     projectPath: process.cwd(),
+    model: options.model,
   });
   const { transcriptPath } = await controller.start();
   const socket = controller.subscribe();
@@ -219,7 +220,7 @@ Options:
   --conversation <id>      Bind existing conversation
   --project <id>           Create conversation under project
   --pane <id>              Bind terminal pane
-  --model <provider/model> Model for opencode (e.g. opencode/big-pickle)
+  --model <model>          Model id. OpenCode accepts provider/model.
   --prompt <text>          Send one prompt and exit
   --terminal               Read prompts from stdin
   --list                   List agents

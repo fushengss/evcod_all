@@ -1,10 +1,11 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   ArrowUp,
   Bot,
   Brain,
   ChevronDown,
+  Check,
   FileText,
   ListChecks,
   LoaderCircle,
@@ -20,6 +21,7 @@ import type { AgentSession } from '../../types';
 export type ComposerOption = {
   value: string;
   label: string;
+  description?: string;
 };
 
 type ComposerAttachment = {
@@ -37,8 +39,8 @@ export function ComposerInput(props: {
   onCancel: () => Promise<void>;
   agentType: string;
   model: string;
-  agentOptions: string[];
-  modelOptions: string[];
+  agentOptions: ComposerOption[];
+  modelOptions: ComposerOption[];
   onAgentTypeChange: (value: string) => void;
   onModelChange: (value: string) => void;
   effort: string;
@@ -63,7 +65,6 @@ export function ComposerInput(props: {
   const running = Boolean(props.session?.lockOwner);
   const primaryCancels = running && !hasSendableContent;
   const primaryDisabled = props.disabled || props.cancelling || (!hasSendableContent && !primaryCancels);
-  const modelValue = props.agentType === 'opencode' ? `model:${props.model}` : `agent:${props.agentType}`;
   const busy = props.sending || props.starting || props.cancelling;
 
   async function submit() {
@@ -145,23 +146,25 @@ export function ComposerInput(props: {
               <Plus size={22} />
             </button>
 
-            <ComposerSelectChip
-              title="Model"
+            <ComposerMenuChip
+              title="AI Agent type"
               icon={<Bot size={20} />}
-              value={modelValue}
+              value={props.agentType}
               disabled={props.disabled || running}
-              options={buildModelOptions(props.agentOptions, props.modelOptions)}
-              onChange={(value) => {
-                if (value.startsWith('model:')) {
-                  props.onAgentTypeChange('opencode');
-                  props.onModelChange(value.slice('model:'.length));
-                  return;
-                }
-                props.onAgentTypeChange(value.slice('agent:'.length));
-              }}
+              options={props.agentOptions}
+              onChange={props.onAgentTypeChange}
             />
 
-            <ComposerSelectChip
+            <ComposerMenuChip
+              title="AI Agent model"
+              icon={<Bot size={20} />}
+              value={props.model}
+              disabled={props.disabled || running}
+              options={props.modelOptions}
+              onChange={props.onModelChange}
+            />
+
+            <ComposerMenuChip
               title="Thinking effort"
               icon={<Brain size={20} />}
               value={props.effort}
@@ -170,7 +173,7 @@ export function ComposerInput(props: {
               onChange={props.onEffortChange}
             />
 
-            <ComposerSelectChip
+            <ComposerMenuChip
               title="Permission mode"
               icon={<ShieldCheck size={20} />}
               value={props.permissionMode}
@@ -242,7 +245,7 @@ export function ComposerInput(props: {
   );
 }
 
-function ComposerSelectChip(props: {
+function ComposerMenuChip(props: {
   title: string;
   icon: ReactNode;
   value: string;
@@ -250,25 +253,68 @@ function ComposerSelectChip(props: {
   disabled?: boolean;
   onChange: (value: string) => void;
 }) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [open, setOpen] = useState(false);
   const selected = props.options.find((option) => option.value === props.value);
+  useEffect(() => {
+    if (!open) return undefined;
+    function onPointerDown(event: PointerEvent) {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') setOpen(false);
+    }
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
   return (
-    <label className={cx('composer-chip', props.disabled && 'disabled')} title={props.title}>
-      {props.icon}
-      <span>{selected?.label ?? props.value}</span>
-      <ChevronDown size={16} />
-      <select
+    <div ref={rootRef} className="composer-menu-chip">
+      <button
+        type="button"
+        className={cx('composer-chip', open && 'open')}
+        title={props.title}
         aria-label={props.title}
-        value={props.value}
+        aria-haspopup="listbox"
+        aria-expanded={open}
         disabled={props.disabled}
-        onChange={(event) => props.onChange(event.target.value)}
+        onClick={() => setOpen((value) => !value)}
       >
-        {props.options.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
-        ))}
-      </select>
-    </label>
+        {props.icon}
+        <span>{(selected?.label ?? props.value) || 'CLI default'}</span>
+        <ChevronDown size={16} />
+      </button>
+      {open ? (
+        <div className="composer-menu-popover" role="listbox" aria-label={props.title}>
+          {props.options.map((option) => {
+            const active = option.value === props.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                className={cx('composer-menu-option', active && 'selected')}
+                role="option"
+                aria-selected={active}
+                onClick={() => {
+                  props.onChange(option.value);
+                  setOpen(false);
+                }}
+              >
+                <span>
+                  <strong>{option.label}</strong>
+                  {option.description ? <small>{option.description}</small> : null}
+                </span>
+                {active ? <Check size={15} /> : null}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -285,27 +331,6 @@ const PERMISSION_OPTIONS: ComposerOption[] = [
   { value: 'ask-first', label: 'Ask first' },
   { value: 'read-only', label: 'Read only' },
 ];
-
-function buildModelOptions(agentOptions: string[], modelOptions: string[]): ComposerOption[] {
-  const agentItems = agentOptions.map((agent) => ({
-    value: `agent:${agent}`,
-    label: titleCase(agent),
-  }));
-  const modelItems = modelOptions.map((model) => ({
-    value: `model:${model}`,
-    label: shortModelLabel(model),
-  }));
-  return [...agentItems, ...modelItems];
-}
-
-function titleCase(value: string) {
-  return value ? `${value.slice(0, 1).toUpperCase()}${value.slice(1)}` : value;
-}
-
-function shortModelLabel(value: string) {
-  const slash = value.lastIndexOf('/');
-  return slash >= 0 ? value.slice(slash + 1) : value;
-}
 
 async function readComposerAttachment(file: File): Promise<ComposerAttachment> {
   const base = {

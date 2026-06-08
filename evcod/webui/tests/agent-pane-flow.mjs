@@ -140,9 +140,17 @@ try {
   await page.getByRole('button', { name: /Fake pane fixture/ }).click();
   await expect(page.locator('.agent-state')).toContainText(/fake \/ idle|fake \/ running/);
   await expect(page.getByRole('button', { name: 'Add attachment' })).toBeVisible();
-  await expect(page.getByLabel('Model')).toBeVisible();
+  await expect(page.locator('.composer-chip select')).toHaveCount(0);
+  await expect(page.getByLabel('AI Agent type')).toBeVisible();
+  await expect(page.getByLabel('AI Agent model')).toBeVisible();
   await expect(page.getByLabel('Thinking effort')).toBeVisible();
   await expect(page.getByLabel('Permission mode')).toBeVisible();
+  await page.getByLabel('AI Agent type').click();
+  await expect(page.getByRole('listbox', { name: 'AI Agent type' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByLabel('AI Agent model').click();
+  await expect(page.getByRole('listbox', { name: 'AI Agent model' })).toBeVisible();
+  await page.keyboard.press('Escape');
   await expect(page.getByRole('button', { name: 'Toggle fast mode' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Toggle plan mode' })).toBeVisible();
   await page.getByRole('textbox', { name: 'Send a prompt' }).fill('pane-a-sync');

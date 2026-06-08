@@ -18,7 +18,7 @@ import { toast, toastError } from '../feedback';
 import { Markdown } from '../markdown';
 import { chatMessagesToStreamItems } from '../chat/chatStreamAdapter';
 import { compactJson, isThinkingMessage, parseThinking, parseTool, parseUsage } from '../messageParts';
-import type { AgentSession, ChatMessage, RpcEvent } from '../types';
+import type { AgentCatalogEntry, AgentSession, ChatMessage, RpcEvent } from '../types';
 import { ChatStreamView } from './chat/ChatStreamView';
 import { ComposerInput } from './chat/ComposerInput';
 
@@ -53,8 +53,10 @@ export function ConversationView(props: {
     const activeCoreId = state.activeCoreId;
     return state.connections.find((core) => core.id === activeCoreId) ?? state.connections[0];
   });
-  const [agentType, setAgentType] = useState(activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType);
-  const [model, setModel] = useState(activeCore?.defaultOpenCodeModel ?? frontendSettings.defaultOpenCodeModel);
+  const initialAgentType = activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType;
+  const [agentCatalog, setAgentCatalog] = useState<AgentCatalogEntry[]>([]);
+  const [agentType, setAgentType] = useState(initialAgentType);
+  const [model, setModel] = useState(initialAgentType === 'opencode' ? activeCore?.defaultOpenCodeModel ?? frontendSettings.defaultOpenCodeModel : '');
   const [effort, setEffort] = useState('extra-high');
   const [permissionMode, setPermissionMode] = useState('full-access');
   const [fastMode, setFastMode] = useState(false);
@@ -65,6 +67,28 @@ export function ConversationView(props: {
   const [cancelling, setCancelling] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+
+  useEffect(() => {
+    if (!props.api) {
+      setAgentCatalog([]);
+      return;
+    }
+    let active = true;
+    props.api
+      .agentCatalog()
+      .then((catalog) => {
+        if (active) setAgentCatalog(catalog.agents ?? []);
+      })
+      .catch((error) => {
+        if (active) {
+          setAgentCatalog([]);
+          toastError(error, 'Could not load agent catalog');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [props.api]);
 
   useEffect(() => {
     if (!props.api || !props.conversationId) {
@@ -79,8 +103,14 @@ export function ConversationView(props: {
         setMessages(messageItems);
         const next = sessions[0];
         setSession(next);
-        if (next?.agentType) setAgentType(next.agentType);
-        else setAgentType(activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType);
+        if (next?.agentType) {
+          setAgentType(next.agentType);
+          setModel(defaultModelForAgent(next.agentType));
+        } else {
+          const nextAgent = activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType;
+          setAgentType(nextAgent);
+          setModel(defaultModelForAgent(nextAgent));
+        }
       })
       .catch((error) => {
         if (active) toastError(error, 'Could not load conversation');
@@ -92,10 +122,15 @@ export function ConversationView(props: {
 
   useEffect(() => {
     if (!session) {
-      setAgentType(activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType);
-      setModel(activeCore?.defaultOpenCodeModel ?? frontendSettings.defaultOpenCodeModel);
+      const nextAgent = activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType;
+      setAgentType(nextAgent);
+      setModel(defaultModelForAgent(nextAgent));
     }
   }, [activeCore?.defaultAgentType, activeCore?.defaultOpenCodeModel, frontendSettings.defaultAgentType, frontendSettings.defaultOpenCodeModel, session]);
+
+  useEffect(() => {
+    if (!model) setModel(defaultModelForAgent(agentType));
+  }, [agentCatalog, agentType, model]);
 
   useEffect(() => {
     for (const event of props.events.slice(-80)) {
@@ -125,7 +160,10 @@ export function ConversationView(props: {
         const next = event.payload.session as AgentSession | undefined;
         if (next) {
           setSession(next);
-          if (next.agentType) setAgentType(next.agentType);
+          if (next.agentType) {
+            setAgentType(next.agentType);
+            setModel(defaultModelForAgent(next.agentType));
+          }
         }
       }
     }
@@ -178,7 +216,7 @@ export function ConversationView(props: {
       props.onConversation(conversationId);
       const next = await props.api.bindAgentSession({ conversationId, paneId, agentType });
       setSession(next);
-      const command = props.api.agentCommand(agentType, conversationId, paneId, agentType === 'opencode' ? model : undefined);
+      const command = props.api.agentCommand(agentType, conversationId, paneId, model.trim() ? model : undefined);
       await props.api.inputPane(paneId, `${command}\r`);
       await props.onRefresh();
       toast(`${agentType} launch sent to terminal`, 'success');
@@ -242,7 +280,29 @@ export function ConversationView(props: {
   const locked = Boolean(session?.lockOwner);
   const composerBusy = sending || starting || lockedByTerminal;
   const statusText = session ? `${session.agentType} / ${session.status}` : 'No agent bound';
-  const agentOptions = useMemo(() => unique([agentType, ...AGENTS]), [agentType]);
+  const catalogEntries = useMemo(() => buildCatalogEntries(agentCatalog, agentType), [agentCatalog, agentType]);
+  const agentOptions = useMemo(
+    () =>
+      catalogEntries.map((entry) => ({
+        value: entry.id,
+        label: entry.label || titleCase(entry.id),
+        description: entry.available ? availableAgentDescription(entry) : 'Not detected on this core',
+      })),
+    [catalogEntries],
+  );
+  const modelOptions = useMemo(() => buildModelOptions(catalogEntries.find((entry) => entry.id === agentType), model, agentType), [agentType, catalogEntries, model]);
+
+  function defaultModelForAgent(nextAgent: string) {
+    const entry = agentCatalog.find((item) => item.id === nextAgent);
+    if (entry?.defaultModel) return entry.defaultModel;
+    if (nextAgent === 'opencode') return activeCore?.defaultOpenCodeModel ?? frontendSettings.defaultOpenCodeModel;
+    return '';
+  }
+
+  function changeAgentType(nextAgent: string) {
+    setAgentType(nextAgent);
+    setModel(defaultModelForAgent(nextAgent));
+  }
 
   return (
     <div className="conversation">
@@ -265,8 +325,8 @@ export function ConversationView(props: {
         agentType={agentType}
         model={model}
         agentOptions={agentOptions}
-        modelOptions={OPENCODE_MODELS}
-        onAgentTypeChange={setAgentType}
+        modelOptions={modelOptions}
+        onAgentTypeChange={changeAgentType}
         onModelChange={setModel}
         effort={effort}
         onEffortChange={setEffort}
@@ -426,8 +486,78 @@ function isLockedByTerminal(session: AgentSession) {
   return Boolean(session.lockOwner && session.lockOwner !== 'web');
 }
 
-function unique(values: string[]) {
-  return values.filter((value, index) => value && values.indexOf(value) === index);
+function buildCatalogEntries(catalog: AgentCatalogEntry[], currentAgent: string) {
+  const byId = new Map<string, AgentCatalogEntry>();
+  for (const entry of catalog) {
+    if (entry.id) byId.set(entry.id, entry);
+  }
+  for (const agent of AGENTS) {
+    if (!byId.has(agent)) byId.set(agent, fallbackCatalogEntry(agent));
+  }
+  if (currentAgent && !byId.has(currentAgent)) byId.set(currentAgent, fallbackCatalogEntry(currentAgent));
+  return Array.from(byId.values());
+}
+
+function fallbackCatalogEntry(agent: string): AgentCatalogEntry {
+  const models = agent === 'opencode'
+    ? OPENCODE_MODELS.map((model, index) => ({
+        id: model,
+        label: shortModelLabel(model),
+        source: 'frontend fallback',
+        isDefault: index === 0,
+      }))
+    : [];
+  return {
+    id: agent,
+    label: titleCase(agent),
+    available: false,
+    defaultModel: models.find((model) => model.isDefault)?.id ?? '',
+    models,
+    sources: models.length ? ['frontend fallback'] : [],
+  };
+}
+
+function buildModelOptions(entry: AgentCatalogEntry | undefined, currentModel: string, agentType: string) {
+  const seen = new Set<string>();
+  const options: Array<{ value: string; label: string; description?: string }> = [
+    {
+      value: '',
+      label: 'CLI default',
+      description: `Use ${titleCase(agentType)} default model`,
+    },
+  ];
+  for (const model of entry?.models ?? []) {
+    if (!model.id || seen.has(model.id)) continue;
+    seen.add(model.id);
+    options.push({
+      value: model.id,
+      label: model.label || shortModelLabel(model.id),
+      description: model.description || model.source || undefined,
+    });
+  }
+  if (currentModel && !seen.has(currentModel)) {
+    options.push({
+      value: currentModel,
+      label: shortModelLabel(currentModel),
+      description: 'Current selection',
+    });
+  }
+  return options;
+}
+
+function availableAgentDescription(entry: AgentCatalogEntry) {
+  if (entry.command) return `Detected ${entry.command}`;
+  if (entry.sources?.length) return `Configured from ${entry.sources[0]}`;
+  return 'Configured on this core';
+}
+
+function titleCase(value: string) {
+  return value ? `${value.slice(0, 1).toUpperCase()}${value.slice(1)}` : value;
+}
+
+function shortModelLabel(value: string) {
+  const slash = value.lastIndexOf('/');
+  return slash >= 0 ? value.slice(slash + 1) : value;
 }
 
 function messageLabel(message: ChatMessage) {

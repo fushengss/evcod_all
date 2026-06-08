@@ -12,7 +12,7 @@ export type CoreConnection = {
   notes?: string;
 };
 
-export type FrontendUiStyle = 'forest' | 'graphite' | 'paper' | 'cyber' | 'ember';
+export type FrontendUiStyle = 'one-dark' | 'forest' | 'graphite' | 'paper' | 'cyber' | 'ember';
 
 export type FrontendSettings = {
   uiStyle: FrontendUiStyle;
@@ -98,6 +98,28 @@ export type AgentSession = {
   turnId?: string;
   createdAt: string;
   updatedAt: string;
+};
+
+export type AgentModel = {
+  id: string;
+  label: string;
+  description?: string;
+  source?: string;
+  isDefault?: boolean;
+};
+
+export type AgentCatalogEntry = {
+  id: string;
+  label: string;
+  available: boolean;
+  command?: string;
+  defaultModel?: string;
+  models: AgentModel[];
+  sources?: string[];
+};
+
+export type AgentCatalog = {
+  agents: AgentCatalogEntry[];
 };
 
 export type FileEntry = {
@@ -208,6 +230,7 @@ export type GitBranch = {
 export type GitCommit = {
   hash: string;
   shortHash: string;
+  parents?: string[];
   author: string;
   email: string;
   date: string;

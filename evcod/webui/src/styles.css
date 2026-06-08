@@ -2135,6 +2135,11 @@ button.danger { color: #ffc9c6; }
 .composer-file-input {
   display: none;
 }
+.composer-menu-chip {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+}
 .composer-icon-button,
 .composer-chip,
 .composer-send-button,
@@ -2161,7 +2166,8 @@ button.danger { color: #ffc9c6; }
   height: 15px;
 }
 .composer-icon-button:hover:not(:disabled),
-.composer-chip:hover:not(.disabled) {
+.composer-chip:hover:not(:disabled),
+.composer-chip.open {
   border-color: var(--border-strong);
   background: var(--surface-2);
   color: var(--fg);
@@ -2172,7 +2178,6 @@ button.danger { color: #ffc9c6; }
   color: var(--accent-bright);
 }
 .composer-chip {
-  position: relative;
   gap: 6px;
   max-width: 220px;
   min-width: 0;
@@ -2188,17 +2193,72 @@ button.danger { color: #ffc9c6; }
 .composer-chip svg {
   flex: none;
 }
-.composer-chip select {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  opacity: 0;
-  cursor: pointer;
-}
-.composer-chip.disabled,
+.composer-chip:disabled,
 .composer-icon-button:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+.composer-menu-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 50;
+  display: grid;
+  gap: 3px;
+  width: max-content;
+  min-width: min(320px, calc(100vw - 28px));
+  max-width: min(420px, calc(100vw - 28px));
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  padding: 7px;
+  background: color-mix(in srgb, var(--bg-2) 94%, #ffffff 6%);
+  box-shadow: var(--shadow-lg);
+}
+.composer-menu-option {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 18px;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  border: 1px solid transparent;
+  border-radius: 13px;
+  padding: 7px 9px;
+  color: var(--fg-muted);
+  text-align: left;
+}
+.composer-menu-option:hover,
+.composer-menu-option.selected {
+  border-color: var(--border);
+  background: var(--surface-1);
+  color: var(--fg);
+}
+.composer-menu-option.selected {
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+.composer-menu-option span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.composer-menu-option strong,
+.composer-menu-option small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-menu-option strong {
+  font-size: 12px;
+  font-weight: 650;
+}
+.composer-menu-option small {
+  color: var(--fg-dim);
+  font-size: 10.5px;
+}
+.composer-menu-option svg {
+  justify-self: end;
 }
 .composer-activity {
   width: 30px;

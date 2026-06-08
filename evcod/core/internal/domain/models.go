@@ -81,6 +81,24 @@ type AgentSession struct {
 	UpdatedAt      string  `json:"updatedAt"`
 }
 
+type AgentModel struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Source      string `json:"source,omitempty"`
+	IsDefault   bool   `json:"isDefault,omitempty"`
+}
+
+type AgentCatalogEntry struct {
+	ID           string       `json:"id"`
+	Label        string       `json:"label"`
+	Available    bool         `json:"available"`
+	Command      string       `json:"command,omitempty"`
+	DefaultModel string       `json:"defaultModel,omitempty"`
+	Models       []AgentModel `json:"models"`
+	Sources      []string     `json:"sources,omitempty"`
+}
+
 type FileEntry struct {
 	Name       string  `json:"name"`
 	Path       string  `json:"path"`

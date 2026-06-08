@@ -83,6 +83,7 @@ func (r *Router) routes() {
 	r.mux.HandleFunc("/api/git/stash/apply", r.gitStashApply)
 	r.mux.HandleFunc("/api/terminal/panes", r.terminalPanes)
 	r.mux.HandleFunc("/api/terminal/panes/", r.terminalPaneByID)
+	r.mux.HandleFunc("/api/agent/catalog", r.agentCatalog)
 	r.mux.HandleFunc("/api/agent/sessions", r.agentSessions)
 	r.mux.HandleFunc("/api/agent/sessions/", r.agentSessionByID)
 	r.mux.HandleFunc("/api/conversations", r.conversations)
@@ -104,7 +105,7 @@ func (r *Router) capabilities() map[string]bool {
 		"terminal": true, "files": true, "fileManagement": true, "filePreview": true,
 		"projects": true, "worktrees": true, "workspaceTabs": true, "git": true,
 		"gitHistory": true, "gitBranching": true, "gitStash": true, "conversations": true,
-		"websocketRpc": true, "websocketRelay": true,
+		"websocketRpc": true, "websocketRelay": true, "agentCatalog": true,
 	}
 }
 
@@ -145,6 +146,14 @@ func (r *Router) runtimeSettings(w http.ResponseWriter, req *http.Request) {
 			"EVCOD_API_KEY":  envPresent("EVCOD_API_KEY"),
 		},
 	})
+}
+
+func (r *Router) agentCatalog(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	writeJSON(w, map[string]any{"agents": r.services.Agent.Catalog()})
 }
 
 func (r *Router) projects(w http.ResponseWriter, req *http.Request) {
