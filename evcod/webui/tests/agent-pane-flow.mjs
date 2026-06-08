@@ -160,7 +160,7 @@ try {
     body: JSON.stringify({ data: 'pane-a-terminal\r', encoding: 'utf8' }),
   });
   await page.locator('.title-actions').getByRole('button', { name: /^Chat$/ }).click();
-  await page.getByText('pane-a-terminal').waitFor();
+  await page.getByText('pane-a-terminal', { exact: true }).waitFor();
   await page.getByText('Fake fake received: pane-a-terminal').waitFor();
   await expect(page.locator('.chat-user', { hasText: 'pane-a-terminal' })).toContainText('terminal');
 
