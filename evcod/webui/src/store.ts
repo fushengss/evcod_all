@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware';
 import type { CoreConnection, FrontendSettings, FrontendUiStyle } from './types';
 
 export type AppMode = 'terminal' | 'conversation';
+export type WorkspaceMode = AppMode | 'editor';
 export type AppView = 'workspace' | 'settings';
 type RightPanelTab = 'files' | 'git' | 'events';
 
@@ -18,7 +19,7 @@ type AppStore = {
   activeProjectId?: string;
   activePaneId?: string;
   activeConversationId?: string;
-  mode: AppMode;
+  mode: WorkspaceMode;
   paneViews: Record<string, PaneViewState>;
   frontendSettings: FrontendSettings;
   railExpanded: boolean;
@@ -33,7 +34,7 @@ type AppStore = {
   setActiveProject: (id?: string) => void;
   setActivePane: (id?: string) => void;
   setActiveConversation: (id?: string) => void;
-  setMode: (mode: AppMode) => void;
+  setMode: (mode: WorkspaceMode) => void;
   setPaneMode: (paneId: string, mode: AppMode) => void;
   setPaneConversation: (paneId: string, conversationId?: string) => void;
   removePaneView: (paneId: string) => void;
@@ -54,7 +55,7 @@ const defaultCore: CoreConnection = {
 };
 
 export const DEFAULT_FRONTEND_SETTINGS: FrontendSettings = {
-  uiStyle: 'forest',
+  uiStyle: 'one-dark',
   terminalFontFamily: 'Maple Mono NF CN, Hack Nerd Font Mono, Cascadia Code, Cascadia Mono, Consolas, monospace',
   terminalFontSize: 13,
   terminalLineHeight: 1.2,
@@ -110,24 +111,26 @@ export const useAppStore = create<AppStore>()(
       setActivePane: (id) =>
         set((state) => {
           const paneView = id ? state.paneViews[id] : undefined;
+          const fallbackMode: AppMode = state.mode === 'editor' ? 'terminal' : state.mode;
           // The active conversation and mode follow the active pane so each pane
           // is an independent unit (terminal or chat) — switching panes never
           // leaks one pane's conversation into another.
           return {
             activePaneId: id,
             activeConversationId: paneView?.conversationId,
-            mode: paneView?.mode ?? state.mode,
+            mode: paneView?.mode ?? fallbackMode,
           };
         }),
       setActiveConversation: (id) =>
         set((state) => {
           if (!state.activePaneId) return { activeConversationId: id };
+          const fallbackMode: AppMode = state.mode === 'editor' ? 'terminal' : state.mode;
           return {
             activeConversationId: id,
             paneViews: {
               ...state.paneViews,
               [state.activePaneId]: {
-                mode: state.paneViews[state.activePaneId]?.mode ?? state.mode,
+                mode: state.paneViews[state.activePaneId]?.mode ?? fallbackMode,
                 conversationId: id,
               },
             },
@@ -135,6 +138,7 @@ export const useAppStore = create<AppStore>()(
         }),
       setMode: (mode) =>
         set((state) => {
+          if (mode === 'editor') return { activeView: 'workspace', mode };
           if (!state.activePaneId) return { activeView: 'workspace', mode };
           return {
             activeView: 'workspace',
@@ -215,7 +219,7 @@ function sanitizeFrontendSettings(patch: Partial<FrontendSettings>): Partial<Fro
 }
 
 function sanitizeUiStyle(value: FrontendUiStyle): FrontendUiStyle {
-  return ['forest', 'graphite', 'paper', 'cyber', 'ember'].includes(value) ? value : 'forest';
+  return ['one-dark', 'forest', 'graphite', 'paper', 'cyber', 'ember'].includes(value) ? value : 'one-dark';
 }
 
 function clampNumber(value: number, min: number, max: number) {

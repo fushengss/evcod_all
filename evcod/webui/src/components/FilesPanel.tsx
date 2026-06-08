@@ -2,28 +2,21 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as R
 import {
   ChevronDown,
   ChevronRight,
-  Eye,
   File as FileIcon,
   FilePlus,
   FileText,
   Folder,
   FolderOpen,
   FolderPlus,
-  Image as ImageIcon,
   Pencil,
   RefreshCw,
-  RotateCcw,
-  Save,
   Search,
   Trash2,
-  X,
 } from 'lucide-react';
 import { CoreApi } from '../api';
-import { basename, cx, formatBytes, gitStatusMeta, parentPath } from '../lib';
+import { basename, cx, gitStatusMeta, parentPath } from '../lib';
 import { confirmDialog, toast, toastError } from '../feedback';
-import { Markdown } from '../markdown';
-import type { FileEntry, FileReadResult, FileSearchHit } from '../types';
-import { MonacoTextEditor } from './MonacoEditors';
+import type { FileEntry, FileSearchHit } from '../types';
 
 type Row = { entry: FileEntry; depth: number };
 
@@ -38,18 +31,20 @@ function ancestors(path: string): string[] {
   return result;
 }
 
-export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; activeWorktreeId?: string; onRefresh: () => Promise<void> }) {
+export function FilesPanel(props: {
+  api?: CoreApi;
+  activeProjectId?: string;
+  activeWorktreeId?: string;
+  activeFilePath?: string;
+  onOpenFile?: (path: string) => Promise<void> | void;
+  onRefresh: () => Promise<void>;
+}) {
   const [rootEntries, setRootEntries] = useState<FileEntry[]>([]);
   const [childrenByDir, setChildrenByDir] = useState<Record<string, FileEntry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [loadingDirs, setLoadingDirs] = useState<Set<string>>(new Set());
 
   const [selectedPath, setSelectedPath] = useState<string>();
-  const [preview, setPreview] = useState<FileReadResult>();
-  const [content, setContent] = useState('');
-  const [dirty, setDirty] = useState(false);
-  const [showRendered, setShowRendered] = useState(false);
-  const [saving, setSaving] = useState(false);
 
   const [newPath, setNewPath] = useState('');
   const [renaming, setRenaming] = useState<string>();
@@ -103,7 +98,6 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
     expandedRef.current = new Set();
     setChildrenByDir({});
     setSelectedPath(undefined);
-    setPreview(undefined);
     setHits(undefined);
     setSearchOpen(false);
   }, [activeProjectId]);
@@ -140,34 +134,12 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
   }
 
   async function openFile(entry: FileEntry) {
-    if (!api || !activeProjectId) return;
-    try {
-      const result = await api.readFile(activeProjectId, entry.path, activeWorktreeId);
-      setSelectedPath(entry.path);
-      setPreview(result);
-      setContent(result.previewKind === 'text' ? result.content : '');
-      setDirty(false);
-      setShowRendered(result.previewKind === 'text' && result.language === 'markdown');
-    } catch (error) {
-      toastError(error, 'Could not read file');
+    setSelectedPath(entry.path);
+    if (props.onOpenFile) {
+      await props.onOpenFile(entry.path);
+      return;
     }
-  }
-
-  async function save() {
-    if (!api || !activeProjectId || !selectedPath || saving) return;
-    setSaving(true);
-    try {
-      await api.writeFile(activeProjectId, selectedPath, content, activeWorktreeId);
-      setDirty(false);
-      setPreview((current) => (current ? { ...current, content } : current));
-      await reloadTree();
-      await props.onRefresh();
-      toast('Saved', 'success', selectedPath);
-    } catch (error) {
-      toastError(error, 'Could not save file');
-    } finally {
-      setSaving(false);
-    }
+    toast('File opening is unavailable in this view', 'info', entry.path);
   }
 
   async function createEntry(kind: 'file' | 'dir') {
@@ -209,7 +181,6 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
       await api.deleteFile(activeProjectId, entry.path, activeWorktreeId);
       if (selectedPath === entry.path) {
         setSelectedPath(undefined);
-        setPreview(undefined);
       }
       await reloadTree();
       await props.onRefresh();
@@ -270,10 +241,6 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
     };
     return build(rootEntries, 0);
   }, [rootEntries, childrenByDir, expanded]);
-
-  const isTextPreview = preview?.previewKind === 'text';
-  const isImagePreview = preview?.previewKind === 'image';
-  const isMarkdownPreview = isTextPreview && preview?.language === 'markdown';
 
   if (!activeProjectId) {
     return (
@@ -341,7 +308,7 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
         {rows.length === 0 ? <p className="muted tiny pad">This folder is empty.</p> : null}
         {rows.map(({ entry, depth }) => {
           const meta = gitStatusMeta(entry.gitStatus);
-          const isSelected = selectedPath === entry.path;
+          const isSelected = (props.activeFilePath ?? selectedPath) === entry.path;
           return (
             <div
               className={cx('tree-row', entry.isDir && 'dir', isSelected && 'active')}
@@ -389,80 +356,6 @@ export function FilesPanel(props: { api?: CoreApi; activeProjectId?: string; act
         })}
       </div>
 
-      {selectedPath && preview ? (
-        <div className="editor-panel">
-          <div className="editor-head">
-            <span className="editor-path" title={selectedPath}>
-              {isImagePreview ? <ImageIcon size={13} /> : <FileText size={13} />}
-              {selectedPath}
-              {dirty ? <em className="dirty-dot" title="Unsaved changes">*</em> : null}
-            </span>
-            <div className="editor-actions">
-              {isMarkdownPreview ? (
-                <button className="icon-btn" onClick={() => setShowRendered((value) => !value)} title={showRendered ? 'Edit source' : 'Preview'}>
-                  {showRendered ? <Pencil size={13} /> : <Eye size={13} />}
-                </button>
-              ) : null}
-              {dirty ? (
-                <button className="icon-btn" onClick={() => { setContent(preview.content); setDirty(false); }} title="Revert">
-                  <RotateCcw size={13} />
-                </button>
-              ) : null}
-              <button className="icon-btn" aria-label="Close file" onClick={() => { setSelectedPath(undefined); setPreview(undefined); }}>
-                <X size={13} />
-              </button>
-            </div>
-          </div>
-          <div className="editor-body">
-            {isImagePreview && !preview.tooLarge ? (
-              <div className="image-preview">
-                <img src={`data:${preview.mime};base64,${preview.content}`} alt={selectedPath} />
-                <small className="muted">{formatBytes(preview.size)}</small>
-              </div>
-            ) : preview.previewKind === 'unsupported' || preview.binary ? (
-              <div className="empty-state small">
-                {isImagePreview ? <ImageIcon size={22} /> : <FileIcon size={22} />}
-                <span>{isImagePreview ? 'Image too large to preview' : 'Preview is not available for this file type'} - {formatBytes(preview.size)}</span>
-                <small className="muted">
-                  {preview.reason === 'binary' ? 'Binary content is not shown.' : 'Only supported text/code and image files can be previewed.'}
-                </small>
-              </div>
-            ) : showRendered ? (
-              <div className="md-preview">
-                <Markdown source={content} />
-              </div>
-            ) : (
-              <MonacoTextEditor
-                value={content}
-                language={preview.language}
-                readOnly={preview.tooLarge}
-                onChange={(value) => {
-                  if (preview.tooLarge) return;
-                  setContent(value);
-                  setDirty(true);
-                }}
-                onSave={() => {
-                  if (!preview.tooLarge) void save();
-                }}
-              />
-            )}
-          </div>
-          {isTextPreview ? (
-            <div className="editor-foot">
-              {preview.tooLarge ? (
-                <small className="warn">Large file - opened read-only (first 2 MB shown).</small>
-              ) : (
-                <>
-                  <span className="muted tiny">{formatBytes(preview.size)}</span>
-                  <button className="primary-action inline" onClick={save} disabled={!dirty || saving}>
-                    <Save size={14} /> {saving ? 'Saving' : 'Save'}
-                  </button>
-                </>
-              )}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
     </section>
   );
 }

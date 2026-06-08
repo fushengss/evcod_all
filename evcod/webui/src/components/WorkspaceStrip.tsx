@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { Code2, GitBranch, Pin, PinOff, Plus, RefreshCw, TerminalSquare, X } from 'lucide-react';
+import { GitBranch, Plus, RefreshCw, X } from 'lucide-react';
 import { CoreApi } from '../api';
 import { cx } from '../lib';
 import { confirmDialog, toast, toastError } from '../feedback';
-import type { Worktree, WorkspaceTab } from '../types';
+import type { Worktree } from '../types';
 
 export function WorkspaceStrip(props: {
   api?: CoreApi;
@@ -11,9 +11,8 @@ export function WorkspaceStrip(props: {
   projectPath?: string;
   worktrees: Worktree[];
   activeWorktreeId?: string;
-  tabs: WorkspaceTab[];
   onWorktree: (id: string) => void;
-  onActivateTab: (tab: WorkspaceTab) => void;
+  onOpenGit: () => void;
   onRefresh: () => Promise<void>;
 }) {
   const [creating, setCreating] = useState(false);
@@ -22,37 +21,6 @@ export function WorkspaceStrip(props: {
   const [path, setPath] = useState('');
   const [createBranch, setCreateBranch] = useState(true);
   const [busy, setBusy] = useState(false);
-
-  async function openTab(kind: string) {
-    if (!props.api || !props.projectId) return;
-    const title = kind === 'vcs' ? 'Source Control' : kind === 'editor' ? 'Editor' : 'Terminal';
-    try {
-      await props.api.createWorkspaceTab(props.projectId, kind, title, undefined, props.activeWorktreeId);
-      await props.onRefresh();
-    } catch (error) {
-      toastError(error, 'Could not open tab');
-    }
-  }
-
-  async function closeTab(tab: WorkspaceTab) {
-    if (!props.api) return;
-    try {
-      await props.api.deleteWorkspaceTab(tab.id);
-      await props.onRefresh();
-    } catch (error) {
-      toastError(error, 'Could not close tab');
-    }
-  }
-
-  async function togglePin(tab: WorkspaceTab) {
-    if (!props.api) return;
-    try {
-      await props.api.updateWorkspaceTab(tab.id, { pinned: !tab.pinned });
-      await props.onRefresh();
-    } catch (error) {
-      toastError(error, 'Could not update tab');
-    }
-  }
 
   async function refreshWorktrees() {
     if (!props.api || !props.projectId) return;
@@ -116,9 +84,6 @@ export function WorkspaceStrip(props: {
     }
   }
 
-  const kindIcon = (kind: string) =>
-    kind === 'vcs' ? <GitBranch size={13} /> : kind === 'editor' ? <Code2 size={13} /> : <TerminalSquare size={13} />;
-
   return (
     <div className="workspace-strip">
       <div className="worktree-pills">
@@ -145,26 +110,7 @@ export function WorkspaceStrip(props: {
       </div>
 
       <div className="workspace-tabs">
-        {props.tabs.map((tab) => (
-          <div className={cx('ws-tab', tab.active && 'selected', tab.pinned && 'pinned')} key={tab.id}>
-            <button className="ws-tab-main" onClick={() => props.onActivateTab(tab)} title={tab.title}>
-              {kindIcon(tab.kind)}
-              <span>{tab.title}</span>
-            </button>
-            <button className="ws-tab-pin" aria-label={tab.pinned ? 'Unpin tab' : 'Pin tab'} onClick={() => togglePin(tab)}>
-              {tab.pinned ? <PinOff size={11} /> : <Pin size={11} />}
-            </button>
-            {!tab.pinned ? (
-              <button className="ws-tab-x" aria-label="Close tab" onClick={() => closeTab(tab)}>
-                <X size={11} />
-              </button>
-            ) : null}
-          </div>
-        ))}
-        <button className="strip-ghost" onClick={() => openTab('terminal')} disabled={!props.projectId}>
-          <Plus size={13} /> Tab
-        </button>
-        <button className="strip-ghost" onClick={() => openTab('vcs')} disabled={!props.projectId}>
+        <button className="strip-ghost" onClick={props.onOpenGit} disabled={!props.projectId}>
           <GitBranch size={13} /> Git
         </button>
       </div>

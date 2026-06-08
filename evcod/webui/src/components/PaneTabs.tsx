@@ -1,7 +1,7 @@
-import { Eraser, MessageSquare, Plus, TerminalSquare, X } from 'lucide-react';
+import { Code2, Eraser, GitBranch, GitCompareArrows, MessageSquare, Plus, TerminalSquare, X } from 'lucide-react';
 import { cx } from '../lib';
 import type { AppMode, PaneViewState } from '../store';
-import type { TerminalPane } from '../types';
+import type { TerminalPane, WorkspaceTab } from '../types';
 
 // A single, always-visible strip of pane tabs shared by both views. Every pane is
 // an independent unit that the user flips between terminal and chat *in its own
@@ -9,15 +9,20 @@ import type { TerminalPane } from '../types';
 export function PaneTabs(props: {
   panes: TerminalPane[];
   activePaneId?: string;
+  workspaceTabs?: WorkspaceTab[];
+  activeWorkspaceTab?: WorkspaceTab;
   paneViews: Record<string, PaneViewState>;
   globalMode: AppMode;
   showChatControls: boolean;
   onActivate: (id: string) => void;
+  onActivateWorkspaceTab?: (tab: WorkspaceTab) => void;
   onSetMode: (paneId: string, mode: AppMode) => void;
   onNew: () => void;
   onClose: (pane: TerminalPane) => void;
+  onCloseWorkspaceTab?: (tab: WorkspaceTab) => void;
   onClear?: () => void;
 }) {
+  const documentActive = Boolean(props.activeWorkspaceTab);
   const activeMode = props.showChatControls
     ? props.activePaneId
       ? props.paneViews[props.activePaneId]?.mode ?? props.globalMode
@@ -30,7 +35,7 @@ export function PaneTabs(props: {
         {props.panes.map((pane) => {
           const mode = props.showChatControls ? props.paneViews[pane.id]?.mode ?? props.globalMode : 'terminal';
           const isChat = mode === 'conversation';
-          const selected = pane.id === props.activePaneId;
+          const selected = !documentActive && pane.id === props.activePaneId;
           return (
             <div className={cx('term-tab', selected && 'selected', isChat && 'chat')} key={pane.id}>
               <button className="term-tab-main" onClick={() => props.onActivate(pane.id)} title={pane.cwd}>
@@ -57,11 +62,24 @@ export function PaneTabs(props: {
             </div>
           );
         })}
+        {props.workspaceTabs?.map((tab) => (
+          <div className={cx('term-tab', 'document', tab.active && 'selected', tab.kind.startsWith('diff') && 'diff')} key={tab.id}>
+            <button className="term-tab-main" onClick={() => props.onActivateWorkspaceTab?.(tab)} title={tab.path ?? tab.title}>
+              {tab.kind === 'vcs' ? <GitBranch size={13} /> : tab.kind.startsWith('diff') ? <GitCompareArrows size={13} /> : <Code2 size={13} />}
+              <span className="term-tab-title">{tab.title}</span>
+            </button>
+            {!tab.pinned ? (
+              <button className="term-tab-x" aria-label={`Close ${tab.title}`} onClick={() => props.onCloseWorkspaceTab?.(tab)}>
+                <X size={11} />
+              </button>
+            ) : null}
+          </div>
+        ))}
         <button className="strip-ghost" onClick={props.onNew}>
           <Plus size={13} /> New pane
         </button>
       </div>
-      {props.activePaneId && activeMode === 'terminal' && props.onClear ? (
+      {!documentActive && props.activePaneId && activeMode === 'terminal' && props.onClear ? (
         <button className="strip-ghost" onClick={props.onClear} title="Clear view">
           <Eraser size={13} />
         </button>

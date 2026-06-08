@@ -22,8 +22,57 @@ globalMonaco.MonacoEnvironment ??= {
   },
 };
 
+let oneDarkRegistered = false;
+
+function ensureOneDarkTheme() {
+  if (oneDarkRegistered) return;
+  monaco.editor.defineTheme('one-dark', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [
+      { token: '', foreground: 'abb2bf', background: '282c34' },
+      { token: 'comment', foreground: '5c6370', fontStyle: 'italic' },
+      { token: 'keyword', foreground: 'c678dd' },
+      { token: 'operator', foreground: '56b6c2' },
+      { token: 'number', foreground: 'd19a66' },
+      { token: 'string', foreground: '98c379' },
+      { token: 'type', foreground: 'e5c07b' },
+      { token: 'class', foreground: 'e5c07b' },
+      { token: 'function', foreground: '61afef' },
+      { token: 'variable', foreground: 'e06c75' },
+      { token: 'constant', foreground: 'd19a66' },
+      { token: 'tag', foreground: 'e06c75' },
+      { token: 'attribute.name', foreground: 'd19a66' },
+      { token: 'delimiter', foreground: 'abb2bf' },
+    ],
+    colors: {
+      'editor.background': '#282c34',
+      'editor.foreground': '#abb2bf',
+      'editorLineNumber.foreground': '#4b5263',
+      'editorLineNumber.activeForeground': '#abb2bf',
+      'editorCursor.foreground': '#528bff',
+      'editor.selectionBackground': '#3e4451',
+      'editor.inactiveSelectionBackground': '#353b45',
+      'editor.lineHighlightBackground': '#2c313c',
+      'editorIndentGuide.background1': '#3b4048',
+      'editorIndentGuide.activeBackground1': '#5c6370',
+      'editorWhitespace.foreground': '#3b4048',
+      'editorGutter.background': '#282c34',
+      'editorWidget.background': '#21252b',
+      'editorSuggestWidget.background': '#21252b',
+      'editorSuggestWidget.border': '#3b4048',
+      'editorSuggestWidget.foreground': '#abb2bf',
+      'editorSuggestWidget.selectedBackground': '#2c313a',
+      'scrollbarSlider.background': '#4b526366',
+      'scrollbarSlider.hoverBackground': '#5c637099',
+      'scrollbarSlider.activeBackground': '#747d91aa',
+    },
+  });
+  oneDarkRegistered = true;
+}
+
 const baseOptions: monaco.editor.IStandaloneEditorConstructionOptions = {
-  theme: 'vs-dark',
+  theme: 'one-dark',
   automaticLayout: true,
   minimap: { enabled: false },
   fontSize: 12,
@@ -53,6 +102,7 @@ export function MonacoTextEditor(props: {
 
   useEffect(() => {
     if (!hostRef.current) return;
+    ensureOneDarkTheme();
     const editor = monaco.editor.create(hostRef.current, {
       ...baseOptions,
       value: props.value,
@@ -119,6 +169,7 @@ export const MonacoDiffViewer = forwardRef<MonacoDiffHandle, {
 
   useEffect(() => {
     if (!hostRef.current) return;
+    ensureOneDarkTheme();
     const diff = monaco.editor.createDiffEditor(hostRef.current, {
       ...baseOptions,
       readOnly: true,
@@ -129,6 +180,7 @@ export const MonacoDiffViewer = forwardRef<MonacoDiffHandle, {
     });
     diffRef.current = diff;
     return () => {
+      diff.setModel(null);
       modelsRef.current?.original.dispose();
       modelsRef.current?.modified.dispose();
       diff.dispose();
@@ -140,6 +192,7 @@ export const MonacoDiffViewer = forwardRef<MonacoDiffHandle, {
   useEffect(() => {
     const diff = diffRef.current;
     if (!diff) return;
+    diff.setModel(null);
     modelsRef.current?.original.dispose();
     modelsRef.current?.modified.dispose();
     const language = props.language || 'plaintext';

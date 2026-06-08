@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Activity, FileText, GitBranch, Trash2 } from 'lucide-react';
 import { CoreApi } from '../api';
 import { cx, formatTime } from '../lib';
-import type { RpcEvent } from '../types';
+import type { GitFileStatus, RpcEvent } from '../types';
 import { FilesPanel } from './FilesPanel';
 import { GitPanel } from './GitPanel';
 
@@ -12,9 +12,16 @@ export function RightPanel(props: {
   api?: CoreApi;
   activeProjectId?: string;
   activeWorktreeId?: string;
+  repoName?: string;
+  activeFilePath?: string;
   events: RpcEvent[];
   panel: Panel;
   onPanel: (panel: Panel) => void;
+  onOpenFile?: (path: string) => Promise<void> | void;
+  onOpenDiff?: (file: GitFileStatus) => Promise<void> | void;
+  activeDiffPath?: string;
+  activeDiffStaged?: boolean;
+  onReviewChanges?: (diff: string, branch: string, targetBranch?: string) => Promise<void> | void;
   onClearEvents: () => void;
   onRefresh: () => Promise<void>;
 }) {
