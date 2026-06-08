@@ -350,11 +350,17 @@ var supportedTextExt = map[string]string{
 	".xml": "xml", ".yml": "yaml", ".yaml": "yaml", ".toml": "ini", ".ini": "ini", ".csv": "csv",
 	".log": "plaintext", ".go": "go", ".rs": "rust", ".py": "python", ".java": "java",
 	".c": "c", ".cpp": "cpp", ".h": "c", ".hpp": "cpp", ".cs": "csharp", ".sh": "shell",
-	".bat": "bat", ".ps1": "powershell", ".sql": "sql",
+	".bat": "bat", ".ps1": "powershell", ".sql": "sql", ".mjs": "javascript", ".cjs": "javascript",
+	".mts": "typescript", ".cts": "typescript", ".vue": "html", ".svelte": "html", ".astro": "html",
+	".less": "less", ".styl": "css", ".php": "php", ".rb": "ruby", ".swift": "swift", ".kt": "kotlin",
+	".kts": "kotlin", ".dart": "dart", ".r": "r", ".lua": "lua", ".pl": "perl", ".ex": "elixir",
+	".exs": "elixir", ".erl": "erlang", ".hrl": "erlang", ".fs": "fsharp", ".fsx": "fsharp",
+	".clj": "clojure", ".scala": "scala", ".gradle": "groovy",
 }
 
 var supportedTextNames = map[string]string{
 	".gitignore": "ignore", "dockerfile": "dockerfile", "makefile": "makefile", "license": "plaintext", "readme": "markdown",
+	".dockerignore": "ignore", ".env": "plaintext", ".npmrc": "ini", ".prettierrc": "json", ".eslintrc": "json",
 }
 
 var supportedImageExt = map[string]string{
@@ -729,7 +735,7 @@ func (s *GitService) Log(projectID, worktreeID string, limit int) ([]domain.GitC
 	if limit <= 0 || limit > 500 {
 		limit = 60
 	}
-	format := "%H%x1f%h%x1f%an%x1f%ae%x1f%cI%x1f%cr%x1f%s%x1e"
+	format := "%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%cI%x1f%cr%x1f%s%x1e"
 	output, err := runGit(root, "log", "-n"+strconv.Itoa(limit), "--pretty=format:"+format)
 	if err != nil {
 		return []domain.GitCommit{}, nil
@@ -737,10 +743,17 @@ func (s *GitService) Log(projectID, worktreeID string, limit int) ([]domain.GitC
 	commits := []domain.GitCommit{}
 	for _, record := range strings.Split(output, "\x1e") {
 		fields := strings.Split(strings.TrimSpace(record), "\x1f")
-		if len(fields) < 7 {
+		if len(fields) < 8 {
 			continue
 		}
-		commits = append(commits, domain.GitCommit{Hash: fields[0], ShortHash: fields[1], Author: fields[2], Email: fields[3], Date: fields[4], RelativeDate: fields[5], Subject: fields[6]})
+		parents := []string{}
+		if trimmed := strings.TrimSpace(fields[2]); trimmed != "" {
+			parents = strings.Fields(trimmed)
+		}
+		commits = append(commits, domain.GitCommit{
+			Hash: fields[0], ShortHash: fields[1], Parents: parents,
+			Author: fields[3], Email: fields[4], Date: fields[5], RelativeDate: fields[6], Subject: fields[7],
+		})
 	}
 	return commits, nil
 }

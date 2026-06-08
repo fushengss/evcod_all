@@ -141,13 +141,14 @@ type GitBranch struct {
 }
 
 type GitCommit struct {
-	Hash         string `json:"hash"`
-	ShortHash    string `json:"shortHash"`
-	Author       string `json:"author"`
-	Email        string `json:"email"`
-	Date         string `json:"date"`
-	RelativeDate string `json:"relativeDate"`
-	Subject      string `json:"subject"`
+	Hash         string   `json:"hash"`
+	ShortHash    string   `json:"shortHash"`
+	Parents      []string `json:"parents"`
+	Author       string   `json:"author"`
+	Email        string   `json:"email"`
+	Date         string   `json:"date"`
+	RelativeDate string   `json:"relativeDate"`
+	Subject      string   `json:"subject"`
 }
 
 type GitStashEntry struct {
