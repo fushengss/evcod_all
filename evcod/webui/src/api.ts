@@ -346,6 +346,13 @@ export class CoreApi {
     });
   }
 
+  createAgentMessage(conversationId: string, message: Partial<Pick<ChatMessage, 'id' | 'role' | 'kind' | 'content' | 'turnId' | 'source' | 'status' | 'payload'>>) {
+    return this.request<ChatMessage>(`/api/conversations/${conversationId}/agent/messages`, {
+      method: 'POST',
+      body: JSON.stringify(message),
+    });
+  }
+
   listAgentSessions(conversationId?: string) {
     const params = new URLSearchParams();
     if (conversationId) params.set('conversationId', conversationId);

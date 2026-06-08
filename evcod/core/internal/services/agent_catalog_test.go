@@ -1,6 +1,10 @@
 package services
 
-import "testing"
+import (
+	"testing"
+
+	"evcod/core/internal/domain"
+)
 
 func TestSplitModelList(t *testing.T) {
 	got := splitModelList("alpha, beta;gamma\n delta\t")
@@ -30,4 +34,29 @@ default_model = "gpt-5.5"
 	if models[1].ID != "gpt-5.5" {
 		t.Fatalf("unexpected second model: %#v", models[1])
 	}
+}
+
+func TestAgentCatalogFallbackModelsCoverNativeAgents(t *testing.T) {
+	specs := agentCatalogSpecs()
+	byID := map[string]agentCatalogSpec{}
+	for _, spec := range specs {
+		byID[spec.ID] = spec
+	}
+	assertHasModel(t, byID["claude"].FallbackModels, "opus")
+	assertHasModel(t, byID["claude"].FallbackModels, "claude-sonnet-4-6")
+	assertHasModel(t, byID["codex"].FallbackModels, "gpt-5.5")
+	assertHasModel(t, byID["codex"].FallbackModels, "gpt-5-codex")
+	assertHasModel(t, byID["opencode"].FallbackModels, "opencode/big-pickle")
+	assertHasModel(t, byID["opencode"].FallbackModels, "openai/gpt-5.5")
+	assertHasModel(t, byID["opencode"].FallbackModels, "anthropic/claude-sonnet-4-6")
+}
+
+func assertHasModel(t *testing.T, models []domain.AgentModel, id string) {
+	t.Helper()
+	for _, model := range models {
+		if model.ID == id {
+			return
+		}
+	}
+	t.Fatalf("expected model %q in %#v", id, models)
 }

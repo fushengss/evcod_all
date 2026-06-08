@@ -8,6 +8,7 @@ const apiKey = (process.env.EVCOD_API_KEY ?? (await readFile(keyPath, 'utf8'))).
 const coreBase = process.env.EVCOD_CORE_URL ?? 'http://127.0.0.1:10065';
 const webBase = process.env.EVCOD_WEB_URL ?? 'http://127.0.0.1:10066';
 const projectRoot = resolve(fileURLToPath(new URL(`../../.tmp/agent-pane-flow-${Date.now()}`, import.meta.url)));
+const warpBin = fileURLToPath(new URL('../../../evcod_warp/bin/evcod-warp.js', import.meta.url)).replace(/\\/g, '/');
 const headers = { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' };
 
 function assert(condition, message) {
@@ -117,7 +118,8 @@ try {
     body: JSON.stringify({ projectId: project.id, title: 'Fake pane fixture' }),
   });
   const fakeCommand = [
-    'evcod-warp',
+    'node',
+    warpBin,
     'fake',
     '--core',
     coreBase,

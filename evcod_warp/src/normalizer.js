@@ -67,6 +67,28 @@ function stringifyContent(value) {
   return JSON.stringify(value);
 }
 
+function extractCodexText(value) {
+  if (value == null) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value.map(codexContentPartText).filter(Boolean).join('\n');
+  }
+  return codexContentPartText(value);
+}
+
+function codexContentPartText(part) {
+  if (part == null) return '';
+  if (typeof part === 'string') return part;
+  if (typeof part !== 'object') return String(part);
+  const type = part.type;
+  const value = part.text ?? part.message ?? part.delta ?? part.reasoning ?? part.content;
+  if (value == null) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return extractCodexText(value);
+  if (type === 'text' || type === 'input_text' || type === 'output_text') return stringifyContent(value);
+  return '';
+}
+
 // Parse one line from a Claude Code session transcript (~/.claude/projects/<cwd>/<id>.jsonl).
 // Transcript lines are complete (not token-streamed): assistant lines carry content
 // blocks; tool results arrive as user-role lines with tool_result blocks; plain
@@ -121,12 +143,22 @@ export function normalizeCodexTranscriptLine(line) {
   const type = payload.type;
   if (line.type === 'response_item') {
     if (type === 'message') {
-      if (payload.role === 'user') return [];
-      const text = Array.isArray(payload.content)
-        ? payload.content.map((part) => part.text ?? part.content ?? '').filter(Boolean).join('\n')
-        : stringifyContent(payload.content);
+      const text = extractCodexText(payload.content);
+      if (payload.role === 'user') {
+        return text.trim() && !shouldIgnoreSyntheticCodexUserMessage(text)
+          ? [{
+              role: 'user',
+              kind: 'text',
+              content: text,
+              status: 'completed',
+              payload,
+              key: `codex:user:${payload.id ?? line.timestamp ?? text.slice(0, 40)}`,
+            }]
+          : [];
+      }
+      if (payload.role && payload.role !== 'assistant') return [];
       return text
-        ? [{ kind: 'text', content: text, status: 'completed', payload, key: `codex:message:${line.timestamp ?? text.slice(0, 40)}` }]
+        ? [{ kind: 'text', role: 'assistant', content: text, status: 'completed', payload, key: `codex:message:${payload.id ?? line.timestamp ?? text.slice(0, 40)}` }]
         : [];
     }
     if (type === 'reasoning') {
@@ -181,7 +213,7 @@ export function normalizeCodexTranscriptLine(line) {
   }
   if (line.type === 'event_msg' && type === 'user_message') {
     const content = codexUserMessageText(payload);
-    return content.trim()
+    return content.trim() && !shouldIgnoreSyntheticCodexUserMessage(content)
       ? [{
           role: 'user',
           kind: 'text',
@@ -192,8 +224,37 @@ export function normalizeCodexTranscriptLine(line) {
         }]
       : [];
   }
+  if (line.type === 'event_msg' && (type === 'agent_message' || type === 'agent_message_delta')) {
+    const content = extractCodexText(payload.message ?? payload.text ?? payload.content ?? payload.delta);
+    return content
+      ? [{
+          role: 'assistant',
+          kind: 'text',
+          content,
+          status: 'completed',
+          payload,
+          key: `codex:${type}:${payload.id ?? line.timestamp ?? content.slice(0, 40)}`,
+        }]
+      : [];
+  }
+  if (line.type === 'event_msg' && (type === 'agent_reasoning' || type === 'agent_reasoning_delta')) {
+    const content = extractCodexText(payload.delta ?? payload.text ?? payload.message ?? payload.reasoning ?? payload.content);
+    return content
+      ? [{
+          kind: 'reasoning',
+          content,
+          status: 'completed',
+          payload,
+          key: `codex:${type}:${payload.id ?? line.timestamp ?? content.slice(0, 40)}`,
+        }]
+      : [];
+  }
   if (line.type === 'event_msg' && type === 'task_complete') {
     return [{ kind: 'usage', status: 'completed', payload, finalizesTurn: true, key: `codex:task_complete:${payload.turn_id ?? line.timestamp ?? ''}` }];
+  }
+  if (line.type === 'event_msg' && (type === 'task_failed' || type === 'turn_aborted')) {
+    const content = String(payload.message ?? payload.error ?? type);
+    return [{ kind: 'error', content, status: 'failed', payload, finalizesTurn: true, key: `codex:${type}:${payload.turn_id ?? line.timestamp ?? content}` }];
   }
   if (line.type === 'event_msg' && type === 'error') {
     return [{ kind: 'error', content: String(payload.message ?? 'codex error'), status: 'failed', payload, finalizesTurn: true }];
@@ -204,6 +265,7 @@ export function normalizeCodexTranscriptLine(line) {
 function codexUserMessageText(payload) {
   if (payload.message != null) return String(payload.message);
   if (payload.text != null) return String(payload.text);
+  if (payload.content != null) return extractCodexText(payload.content);
   if (Array.isArray(payload.text_elements)) {
     return payload.text_elements
       .map((part) => (typeof part === 'string' ? part : part.text ?? part.content ?? part.message ?? ''))
@@ -211,6 +273,11 @@ function codexUserMessageText(payload) {
       .join('\n');
   }
   return '';
+}
+
+function shouldIgnoreSyntheticCodexUserMessage(content) {
+  const normalized = String(content ?? '').trim();
+  return normalized.startsWith('# AGENTS.md instructions') || normalized.startsWith('<environment_context>');
 }
 
 // Parse one JSONL record from Qwen Code transcripts

@@ -1,7 +1,7 @@
 import { isThinkingMessage, parseThinking, parseTool, parseUsage } from '../messageParts';
 import type { ChatMessage } from '../types';
 import { mergeToolDetails, normalizeToolDetail, normalizeToolStatus } from './toolDetail';
-import type { AssistantStreamItem, EvcodStreamItem, ToolCallStreamItem, TurnFooterStreamItem } from './streamTypes';
+import type { ActivityStreamItem, AssistantStreamItem, EvcodStreamItem, ToolCallStreamItem, TurnFooterStreamItem } from './streamTypes';
 
 export function chatMessagesToStreamItems(messages: ChatMessage[]): EvcodStreamItem[] {
   const sorted = [...messages].sort(bySeq);
@@ -111,6 +111,19 @@ export function chatMessagesToStreamItems(messages: ChatMessage[]): EvcodStreamI
         timestamp,
         status: 'completed',
         detail: { type: 'plan', text: message.content },
+        turnId: message.turnId,
+      });
+      continue;
+    }
+
+    if (message.kind === 'activity' || message.kind === 'status') {
+      items.push({
+        kind: 'activity_log',
+        id: message.id,
+        timestamp,
+        activityType: activityTypeFromMessage(message),
+        message: message.content,
+        metadata: message.payload,
         turnId: message.turnId,
       });
       continue;
@@ -250,6 +263,14 @@ function appendChunk(base: string, chunk: string) {
   if (!base) return chunk;
   if (!chunk) return base;
   return `${base}${chunk}`;
+}
+
+function activityTypeFromMessage(message: ChatMessage): ActivityStreamItem['activityType'] {
+  const value = String(message.payload?.activityType ?? message.status ?? '').toLowerCase();
+  if (value === 'error' || value === 'failed') return 'error';
+  if (value === 'success' || value === 'completed') return 'success';
+  if (value === 'system') return 'system';
+  return 'info';
 }
 
 function bySeq(a: ChatMessage, b: ChatMessage) {

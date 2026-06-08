@@ -104,6 +104,15 @@ test('normalizes Codex rollout transcript records', () => {
   assert.equal(user[0].kind, 'text');
   assert.equal(user[0].content, 'typed in codex tui');
 
+  const responseUser = normalizeCodexTranscriptLine({
+    type: 'response_item',
+    timestamp: 'u2',
+    payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'normal user message' }] },
+  });
+  assert.equal(responseUser[0].role, 'user');
+  assert.equal(responseUser[0].kind, 'text');
+  assert.equal(responseUser[0].content, 'normal user message');
+
   const text = normalizeCodexTranscriptLine({
     type: 'response_item',
     timestamp: 't1',
@@ -131,6 +140,51 @@ test('normalizes Codex rollout transcript records', () => {
 
   const complete = normalizeCodexTranscriptLine({ type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } });
   assert.equal(complete[0].finalizesTurn, true);
+});
+
+test('normalizes Codex event_msg assistant records from transcripts', () => {
+  const text = normalizeCodexTranscriptLine({
+    type: 'event_msg',
+    timestamp: 'a1',
+    payload: { type: 'agent_message', message: 'assistant event text' },
+  });
+  assert.equal(text[0].role, 'assistant');
+  assert.equal(text[0].kind, 'text');
+  assert.equal(text[0].content, 'assistant event text');
+
+  const reasoning = normalizeCodexTranscriptLine({
+    type: 'event_msg',
+    timestamp: 'r1',
+    payload: { type: 'agent_reasoning_delta', delta: 'thinking event text' },
+  });
+  assert.equal(reasoning[0].kind, 'reasoning');
+  assert.equal(reasoning[0].content, 'thinking event text');
+  assert.equal(reasoning[0].status, 'completed');
+
+  const failed = normalizeCodexTranscriptLine({
+    type: 'event_msg',
+    timestamp: 'f1',
+    payload: { type: 'task_failed', message: 'failed turn' },
+  });
+  assert.equal(failed[0].kind, 'error');
+  assert.equal(failed[0].status, 'failed');
+  assert.equal(failed[0].finalizesTurn, true);
+});
+
+test('ignores synthetic Codex user context records', () => {
+  const messages = normalizeCodexTranscriptLine({
+    type: 'response_item',
+    timestamp: 'ctx1',
+    payload: { type: 'message', role: 'user', content: '<environment_context>\n  <cwd>/tmp/project</cwd>\n</environment_context>' },
+  });
+  assert.deepEqual(messages, []);
+
+  const developer = normalizeCodexTranscriptLine({
+    type: 'response_item',
+    timestamp: 'dev1',
+    payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'internal instruction' }] },
+  });
+  assert.deepEqual(developer, []);
 });
 
 test('normalizes Qwen transcript records', () => {

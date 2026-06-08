@@ -10,6 +10,7 @@
     "test:full-flow": "node tests/full-flow.mjs",
     "test:feature-flow": "node tests/feature-flow.mjs",
     "test:agent-pane": "node tests/agent-pane-flow.mjs",
+    "test:agent-all": "node tests/agent-all-agents-flow.mjs",
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {

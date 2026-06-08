@@ -34,6 +34,7 @@ export class OpencodeTuiController {
     this.pendingWebEchoes = new Map();
     this.completedMessages = new Set();
     this.completedTurns = new Set();
+    this.cancelledTurns = new Set();
     this.currentTurnId = undefined;
     this.activeOwner = undefined;
     this.locked = false;
@@ -115,7 +116,9 @@ export class OpencodeTuiController {
       this.scheduledTurns.add(turnId);
       await this.promptFromChat(agentPromptFromMessage(message, event.payload), turnId, source);
     } else if (event.event === 'agent.cancel.requested') {
+      if (this.currentTurnId) this.cancelledTurns.add(this.currentTurnId);
       if (this.sessionId) await this.server.abort(this.sessionId);
+      await this.#completeActiveTurn('canceled').catch(() => undefined);
     }
   }
 
@@ -132,6 +135,7 @@ export class OpencodeTuiController {
       if (owner !== 'terminal') this.#trackPendingWebEcho(prompt);
       await this.server.sendMessage(this.sessionId, prompt, this.model);
       await this.#drainUntilComplete();
+      if (this.cancelledTurns.delete(turnId)) return;
       await this.core.completeTurn(this.conversationId, turnId, 'completed');
       this.session = await this.core.releaseLock(this.session.id, owner, 'idle');
     } catch (error) {
@@ -186,22 +190,21 @@ export class OpencodeTuiController {
   async #syncMessages(messages) {
     let latestComplete = false;
     for (const raw of messages) {
-      const info = raw.info ?? raw;
-      const { messageId, role, parts } = normalizeOpencodeMessage(raw);
+      const { messageId, role, parts, completed, tokens } = normalizeOpencodeMessage(raw);
       if (role === 'user') {
         await this.#syncUserMessage(messageId, parts);
         continue;
       }
-      const messageComplete = Boolean(info.time?.completed);
+      const messageComplete = Boolean(completed);
       for (const part of parts) {
         await this.#syncPart(part, messageComplete);
       }
-      if (messageComplete && info.tokens && !this.completedMessages.has(messageId)) {
+      if (messageComplete && tokens && !this.completedMessages.has(messageId)) {
         this.completedMessages.add(messageId);
-        await this.#emitUsage(`${messageId}:usage`, info.tokens);
+        await this.#emitUsage(`${messageId}:usage`, tokens);
       }
       if (messageComplete && this.activeOwner === 'terminal') {
-        await this.#completeActiveTurn('completed');
+        await this.#completeActiveTurn(this.cancelledTurns.has(this.currentTurnId) ? 'canceled' : 'completed');
       }
       latestComplete = messageComplete;
     }
@@ -347,7 +350,7 @@ export class OpencodeTuiController {
     this.activeOwner = undefined;
     await this.core.completeTurn(this.conversationId, turnId, status).catch(() => undefined);
     if (this.session) {
-      this.session = await this.core.releaseLock(this.session.id, owner, status === 'completed' ? 'idle' : 'error').catch(() => this.session);
+      this.session = await this.core.releaseLock(this.session.id, owner, status === 'completed' || status === 'canceled' ? 'idle' : 'error').catch(() => this.session);
     }
   }
 

@@ -106,8 +106,9 @@ export function ComposerInput(props: {
   const [syncingConversation, setSyncingConversation] = useState(false);
   const hasSendableContent = props.draft.trim().length > 0 || attachments.length > 0;
   const running = Boolean(props.session?.lockOwner);
-  const primaryCancels = running && !hasSendableContent;
-  const primaryDisabled = props.disabled || props.cancelling || (!hasSendableContent && !primaryCancels);
+  const canCancel = Boolean(props.session && (props.session.lockOwner || props.session.status === 'running' || props.session.status === 'cancelling'));
+  const primaryCancels = canCancel;
+  const primaryDisabled = props.cancelling || (primaryCancels ? false : props.disabled || !hasSendableContent);
   const busy = props.sending || props.starting || props.cancelling;
 
   async function submit() {

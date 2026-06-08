@@ -152,7 +152,8 @@ export class NativeAgentController {
       const turnId = String(event.payload.turnId ?? message?.turnId ?? '');
       await this.enqueuePrompt(agentPromptFromMessage(message, event.payload), turnId, source);
     } else if (event.event === 'agent.cancel.requested') {
-      await this.#completeActiveTurn('failed').catch(() => undefined);
+      if (this.paneId) await this.core.inputPane(this.paneId, '\x03').catch(() => undefined);
+      await this.#completeActiveTurn('canceled').catch(() => undefined);
     }
   }
 
@@ -342,7 +343,7 @@ export class NativeAgentController {
     this.#resolveTurnCompletion(turnId);
     await this.core.completeTurn(this.conversationId, turnId, status).catch(() => undefined);
     if (this.session) {
-      this.session = await this.core.releaseLock(this.session.id, owner, status === 'completed' ? 'idle' : 'error').catch(() => this.session);
+      this.session = await this.core.releaseLock(this.session.id, owner, status === 'completed' || status === 'canceled' ? 'idle' : 'error').catch(() => this.session);
     }
   }
 

@@ -28,15 +28,28 @@ import {
 } from './chat/ComposerInput';
 
 const AGENTS = ['claude', 'opencode', 'codex', 'gemini', 'qwen'];
-// Free, no-auth opencode-hosted models so the chat works out of the box; the
-// native opencode TUI offers the full model picker for everything else.
-const OPENCODE_MODELS = [
-  'opencode/big-pickle',
-  'opencode/deepseek-v4-flash-free',
-  'opencode/mimo-v2.5-free',
-  'opencode/minimax-m3-free',
-  'opencode/nemotron-3-ultra-free',
-];
+const BUILTIN_AGENT_MODELS: Record<string, string[]> = {
+  claude: ['opus', 'sonnet', 'haiku', 'claude-opus-4-8', 'claude-opus-4-8[1m]', 'claude-sonnet-4-6', 'claude-sonnet-4-6[1m]', 'claude-haiku-4-5'],
+  opencode: [
+    'opencode/big-pickle',
+    'opencode/deepseek-v4-flash-free',
+    'opencode/mimo-v2.5-free',
+    'opencode/minimax-m3-free',
+    'opencode/nemotron-3-ultra-free',
+    'openai/gpt-5.5',
+    'openai/gpt-5.5-pro',
+    'openai/gpt-5.4',
+    'openai/gpt-5.4-mini',
+    'anthropic/claude-opus-4-8',
+    'anthropic/claude-sonnet-4-6',
+    'google/gemini-3.5-pro',
+    'deepseek/deepseek-chat-v3.2',
+    'qwen/qwen3-coder-plus',
+  ],
+  codex: ['gpt-5.5', 'gpt-5.5-pro', 'gpt-5.4', 'gpt-5.4-pro', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.3-codex', 'gpt-5.2-codex', 'gpt-5.1-codex-max', 'gpt-5.1-codex-mini', 'gpt-5-codex', 'gpt-5.2', 'gpt-5.1', 'gpt-5'],
+  gemini: ['gemini-3.5-pro', 'gemini-3.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+  qwen: ['qwen3-coder-plus', 'qwen3-coder-flash', 'qwen3-coder-next', 'qwen3-coder', 'qwen-plus', 'qwen-max'],
+};
 
 export function ConversationView(props: {
   api?: CoreApi;
@@ -205,11 +218,25 @@ export function ConversationView(props: {
 
   async function ensureConversation() {
     if (!props.api) return undefined;
-    if (props.conversationId) return props.conversationId;
+    if (props.conversationId) return { id: props.conversationId, created: false };
     const conversation = await props.api.createConversation(props.projectId, 'Remote assistance');
     props.onConversation(conversation.id);
     await props.onRefresh();
-    return conversation.id;
+    return { id: conversation.id, created: true };
+  }
+
+  async function emitActivity(conversationId: string, content: string, activityType: 'system' | 'info' | 'success' | 'error' = 'info') {
+    if (!props.api) return undefined;
+    const message = await props.api.createAgentMessage(conversationId, {
+      role: 'system',
+      kind: 'activity',
+      content,
+      status: activityType === 'error' ? 'failed' : 'completed',
+      source: 'agent',
+      payload: { activityType },
+    });
+    setMessages((items) => upsertMessage(items, message));
+    return message;
   }
 
   async function startAgent(): Promise<AgentSession | undefined> {
@@ -219,10 +246,13 @@ export function ConversationView(props: {
     }
     setStarting(true);
     try {
-      const conversationId = await ensureConversation();
+      const ensured = await ensureConversation();
+      const conversationId = ensured?.id;
       if (!conversationId) return undefined;
+      if (ensured.created) await emitActivity(conversationId, 'Chat conversation created', 'system');
       let paneId = props.activePaneId;
       if (!paneId) {
+        await emitActivity(conversationId, 'Creating native terminal pane', 'info');
         const pane = await props.api.createPane(
           props.projectId,
           activeCore?.terminalRows ?? frontendSettings.terminalRows,
@@ -230,14 +260,18 @@ export function ConversationView(props: {
         );
         paneId = pane.id;
         props.onPane(pane.id);
+        await emitActivity(conversationId, 'Native terminal pane is ready', 'success');
       }
       props.onPaneConversation?.(paneId, conversationId);
       props.onPaneMode?.(paneId, 'conversation');
       props.onConversation(conversationId);
+      await emitActivity(conversationId, `Binding ${titleCase(agentType)} to Chat`, 'info');
       const next = await props.api.bindAgentSession({ conversationId, paneId, agentType });
       setSession(next);
       const command = props.api.agentCommand(agentType, conversationId, paneId, model.trim() ? model : undefined);
+      await emitActivity(conversationId, `Launching ${titleCase(agentType)} in the native terminal`, 'info');
       await props.api.inputPane(paneId, `${command}\r`);
+      await emitActivity(conversationId, `Waiting for ${titleCase(agentType)} to connect`, 'info');
       await props.onRefresh();
       toast(`${agentType} launch sent to terminal`, 'success');
       return next;
@@ -253,6 +287,7 @@ export function ConversationView(props: {
     if (!props.api || !session) return;
     setCancelling(true);
     try {
+      await emitActivity(session.conversationId, `Cancel requested for ${titleCase(session.agentType)}`, 'info').catch(() => undefined);
       setSession(await props.api.cancelAgentSession(session.id, 'web'));
     } catch (error) {
       toastError(error, 'Could not cancel turn');
@@ -282,7 +317,8 @@ export function ConversationView(props: {
       // after auto-start, props.conversationId is still stale (no re-render yet),
       // so re-deriving it would create a second conversation the wrapper isn't
       // bound to and the prompt would never reach the agent.
-      const conversationId = activeSession.conversationId ?? (await ensureConversation());
+      const ensured = activeSession.conversationId ? { id: activeSession.conversationId } : await ensureConversation();
+      const conversationId = ensured?.id;
       if (!conversationId) return false;
       setDraft('');
       const agentContent = buildAgentPrompt(content, { fastMode, planMode, effort, permissionMode });
@@ -334,6 +370,8 @@ export function ConversationView(props: {
     const entry = agentCatalog.find((item) => item.id === nextAgent);
     if (entry?.defaultModel) return entry.defaultModel;
     if (nextAgent === 'opencode') return activeCore?.defaultOpenCodeModel ?? frontendSettings.defaultOpenCodeModel;
+    const fallback = fallbackCatalogEntry(nextAgent);
+    if (fallback.defaultModel) return fallback.defaultModel;
     return '';
   }
 
@@ -541,14 +579,13 @@ function buildCatalogEntries(catalog: AgentCatalogEntry[], currentAgent: string)
 }
 
 function fallbackCatalogEntry(agent: string): AgentCatalogEntry {
-  const models = agent === 'opencode'
-    ? OPENCODE_MODELS.map((model, index) => ({
-        id: model,
-        label: shortModelLabel(model),
-        source: 'frontend fallback',
-        isDefault: index === 0,
-      }))
-    : [];
+  const modelIds = BUILTIN_AGENT_MODELS[agent] ?? [];
+  const models = modelIds.map((model, index) => ({
+    id: model,
+    label: shortModelLabel(model),
+    source: 'frontend fallback',
+    isDefault: index === 0,
+  }));
   return {
     id: agent,
     label: titleCase(agent),

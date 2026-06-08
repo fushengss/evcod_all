@@ -67,46 +67,143 @@ export function delay(ms) {
 // understands. Returns an ordered list of { partKey, role, kind, text, status,
 // payload } so the caller can diff against what it has already emitted.
 export function normalizeOpencodeMessage(message) {
-  const info = message.info ?? message;
-  const role = info.role ?? 'assistant';
-  const parts = message.parts ?? info.parts ?? [];
-  const messageId = info.id ?? message.id ?? '';
+  const info = asRecord(message?.info) ?? asRecord(message?.data?.info) ?? asRecord(message?.message) ?? asRecord(message?.data) ?? asRecord(message) ?? {};
+  const role = inferRole(message, info);
+  const rawParts = collectOpencodeParts(message, info);
+  const messageId = firstString(info, 'id', 'messageId', 'messageID') ?? firstString(message, 'id', 'messageId', 'messageID') ?? fallbackMessageId(role, rawParts.length ? rawParts : info);
   const out = [];
-  parts.forEach((part, index) => {
-    const partKey = `${messageId}:${part.id ?? index}`;
-    const type = part.type;
-    if (type === 'text') {
-      const text = String(part.text ?? '');
-      if (!text) return;
-      out.push({ partKey, role, kind: 'text', text, status: partStatus(part) });
-    } else if (type === 'reasoning') {
-      const text = String(part.text ?? part.reasoning ?? '');
-      if (!text) return;
-      out.push({ partKey, role: 'assistant', kind: 'reasoning', text, status: partStatus(part) });
-    } else if (type === 'tool') {
-      const state = part.state ?? {};
-      const status = state.status ?? 'pending';
-      out.push({
-        partKey,
-        role: 'assistant',
-        kind: 'tool',
-        toolName: part.tool ?? part.name ?? 'tool',
-        status,
-        input: state.input ?? part.input,
-        output: state.output ?? state.result,
-        error: state.error ?? (status === 'error' ? state.output : undefined),
-      });
-    } else if (type === 'step-finish') {
-      const tokens = part.tokens ?? {};
-      out.push({ partKey, role: 'assistant', kind: 'usage', tokens });
-    }
+  rawParts.forEach((part, index) => {
+    out.push(...normalizeOpencodePart(part, index, messageId, role));
   });
-  return { messageId, role, parts: out };
+  if (out.length === 0) {
+    const text = opencodeText(message?.content ?? info.content ?? message?.text ?? info.text ?? message?.message ?? info.message);
+    if (text) out.push({ partKey: `${messageId}:text`, role, kind: 'text', text, status: messageStatus(message, info) });
+  }
+  return {
+    messageId,
+    role,
+    parts: out,
+    completed: isOpencodeMessageComplete(message, info),
+    tokens: opencodeTokens(message, info),
+  };
 }
 
 function partStatus(part) {
-  const status = part.state?.status ?? part.status;
+  const status = part?.state?.status ?? part?.status ?? part?.state;
   if (status === 'completed' || status === 'done') return 'completed';
   if (status === 'error' || status === 'failed') return 'failed';
   return 'streaming';
+}
+
+function normalizeOpencodePart(rawPart, index, messageId, messageRole) {
+  const part = asRecord(rawPart) ?? { text: rawPart };
+  const type = String(part.type ?? part.kind ?? '').toLowerCase().replace(/_/g, '-');
+  const partKey = `${messageId}:${part.id ?? part.partId ?? part.partID ?? index}`;
+  if (type === 'step-finish' || type === 'step-finished' || type === 'usage' || type === 'token-usage') {
+    return [{ partKey, role: 'assistant', kind: 'usage', tokens: part.tokens ?? part.usage ?? part }];
+  }
+  if (isToolPart(type, part)) {
+    const state = asRecord(part.state) ?? part;
+    const status = String(state.status ?? part.status ?? 'pending');
+    return [{
+      partKey,
+      role: 'assistant',
+      kind: 'tool',
+      toolName: String(part.tool ?? part.name ?? part.toolName ?? state.tool ?? state.name ?? 'tool'),
+      status,
+      input: state.input ?? part.input ?? state.arguments ?? part.arguments ?? state.args ?? part.args,
+      output: state.output ?? state.result ?? part.output ?? part.result,
+      error: state.error ?? part.error ?? (status === 'error' || status === 'failed' ? state.output ?? part.output : undefined),
+    }];
+  }
+  if (isReasoningPart(type, part)) {
+    const text = opencodeText(part.text ?? part.reasoning ?? part.thinking ?? part.content ?? part.message ?? part.delta);
+    return text ? [{ partKey, role: 'assistant', kind: 'reasoning', text, status: partStatus(part) }] : [];
+  }
+  const text = opencodeText(part.text ?? part.content ?? part.message ?? part.delta ?? part.input ?? part.output);
+  return text ? [{ partKey, role: part.role ?? messageRole, kind: 'text', text, status: partStatus(part) }] : [];
+}
+
+function inferRole(message, info) {
+  const value = String(message?.role ?? info.role ?? message?.type ?? info.type ?? '').toLowerCase();
+  if (value.includes('user')) return 'user';
+  if (value.includes('system')) return 'system';
+  return 'assistant';
+}
+
+function collectOpencodeParts(message, info) {
+  const candidates = [
+    message?.parts,
+    info.parts,
+    message?.data?.parts,
+    info.data?.parts,
+    message?.message?.parts,
+    info.message?.parts,
+    message?.content,
+    info.content,
+  ];
+  for (const value of candidates) {
+    if (Array.isArray(value)) return value;
+  }
+  return [];
+}
+
+function isOpencodeMessageComplete(message, info) {
+  const status = String(message?.status ?? info.status ?? message?.state ?? info.state ?? '').toLowerCase();
+  return Boolean(message?.time?.completed ?? info.time?.completed ?? message?.completed ?? info.completed) ||
+    status === 'completed' ||
+    status === 'done' ||
+    status === 'idle';
+}
+
+function messageStatus(message, info) {
+  return isOpencodeMessageComplete(message, info) ? 'completed' : 'streaming';
+}
+
+function opencodeTokens(message, info) {
+  return info.tokens ?? message?.tokens ?? info.usage ?? message?.usage;
+}
+
+function isToolPart(type, part) {
+  return type === 'tool' ||
+    type === 'tool-call' ||
+    type === 'tool-use' ||
+    type === 'tool-invocation' ||
+    part.tool ||
+    part.toolName ||
+    part.functionCall;
+}
+
+function isReasoningPart(type, part) {
+  return type === 'reasoning' ||
+    type === 'thinking' ||
+    type === 'thought' ||
+    part.reasoning != null ||
+    part.thinking != null;
+}
+
+function opencodeText(value) {
+  if (value == null) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(opencodeText).filter(Boolean).join('\n');
+  if (typeof value !== 'object') return String(value);
+  return opencodeText(value.text ?? value.content ?? value.message ?? value.delta ?? value.input_text ?? value.output_text);
+}
+
+function asRecord(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+}
+
+function firstString(value, ...keys) {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  for (const key of keys) {
+    const item = record[key];
+    if (typeof item === 'string' && item) return item;
+  }
+  return undefined;
+}
+
+function fallbackMessageId(role, value) {
+  return `opencode:${role}:${JSON.stringify(value ?? '').slice(0, 180)}`;
 }
