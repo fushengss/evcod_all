@@ -12,13 +12,28 @@ import {
 const DISCOVERY_POLL_MS = 800;
 const MIRROR_POLL_MS = 1200;
 const DEFAULT_INPUT_READY_DELAY_MS = 800;
+const DEFAULT_IMPLICIT_TURN_COMPLETE_MS = 1800;
+const DEFAULT_STARTUP_CONFIRM_DELAY_MS = 700;
 
 // Generic wrapper for agents that run native interactive CLIs (claude, codex,
 // gemini, qwen). The agent's own TUI owns the pane terminal; this controller
 // mirrors durable transcript records into evcod chat and forwards web prompts
 // by typing into the same pane PTY.
 export class NativeAgentController {
-  constructor({ core, conversationId, paneId, agentType, projectPath, projectId, model, homeDir = homedir(), env = process.env, spawnImpl = spawn }) {
+  constructor({
+    core,
+    conversationId,
+    paneId,
+    agentType,
+    projectPath,
+    projectId,
+    model,
+    permissionMode,
+    passthroughArgs = [],
+    homeDir = homedir(),
+    env = process.env,
+    spawnImpl = spawn,
+  }) {
     this.core = core;
     this.conversationId = conversationId;
     this.paneId = paneId;
@@ -26,6 +41,8 @@ export class NativeAgentController {
     this.projectPath = projectPath;
     this.projectId = projectId;
     this.model = model;
+    this.permissionMode = normalizePermissionMode(permissionMode);
+    this.passthroughArgs = Array.isArray(passthroughArgs) ? passthroughArgs : [];
     this.homeDir = homeDir;
     this.env = env;
     this.spawnImpl = spawnImpl;
@@ -36,7 +53,10 @@ export class NativeAgentController {
     this.turnInjected = new Map();
     this.turnCompleted = new Set();
     this.turnCompletionWaiters = new Map();
+    this.implicitCompletionTimers = new Map();
     this.emitted = new Map();
+    this.fallbackMessageSeq = 0;
+    this.transcriptEpoch = 0;
     this.lastKnownSize = 0;
     this.lastMessageCount = 0;
     this.partialLine = '';
@@ -45,10 +65,21 @@ export class NativeAgentController {
     this.session = undefined;
     this.proc = undefined;
     this.stopped = false;
+    this.stopping = false;
+    this.startupErrorEmitted = false;
+    this.discoveryPollMs = nativeDiscoveryPollMs(env);
+    this.mirrorPollMs = nativeMirrorPollMs(env);
+    this.implicitTurnCompleteMs = nativeImplicitTurnCompleteMs(env);
   }
 
-  async start() {
-    const agentConfig = getAgentConfig(this.agentType, this.projectPath, { homeDir: this.homeDir, env: this.env, model: this.model });
+  async start({ waitForTranscript = true } = {}) {
+    const agentConfig = getAgentConfig(this.agentType, this.projectPath, {
+      homeDir: this.homeDir,
+      env: this.env,
+      model: this.model,
+      permissionMode: this.permissionMode,
+      passthroughArgs: this.passthroughArgs,
+    });
     if (!agentConfig) throw new Error(`Unknown agent type: ${this.agentType}`);
 
     this.agentConfig = agentConfig;
@@ -77,11 +108,24 @@ export class NativeAgentController {
       shell: platform() === 'win32',
     });
 
-    this.proc?.on?.('error', (err) => console.error(`[native-agent] ${this.agentType} spawn error:`, err));
+    this.proc?.on?.('error', (err) => {
+      this.stopped = true;
+      console.error(`[native-agent] ${this.agentType} spawn error:`, err);
+      void this.#emitStartupError(`Failed to start ${this.agentType}: ${err instanceof Error ? err.message : String(err)}`);
+    });
     this.proc?.on?.('exit', (code) => {
       this.stopped = true;
       console.error(`[native-agent] ${this.agentType} exited with code ${code}`);
+      if (!this.stopping && code !== 0) {
+        void this.#emitStartupError(`${this.agentType} exited during startup${code == null ? '' : ` with code ${code}`}`);
+      }
     });
+
+    this.#scheduleStartupConfirmation(agentConfig);
+    this.inputReadyAt = Date.now() + agentConfig.inputReadyDelayMs;
+    if (!waitForTranscript) {
+      return { agentType: this.agentType, transcriptPath: undefined };
+    }
 
     const transcript = await this.#discoverTranscript(beforeSpawn, 15);
     if (!transcript) {
@@ -93,14 +137,13 @@ export class NativeAgentController {
     this.transcriptPath = transcript.path;
     this.lastKnownSize = transcript.offsetBytes ?? 0;
     this.lastMessageCount = transcript.offsetMessages ?? 0;
-    this.inputReadyAt = Date.now() + agentConfig.inputReadyDelayMs;
     return { agentType: this.agentType, transcriptPath: this.transcriptPath };
   }
 
   async #discoverTranscript(beforeSpawn, maxWaitSec) {
     const deadline = Date.now() + maxWaitSec * 1000;
     while (Date.now() < deadline) {
-      await delay(DISCOVERY_POLL_MS);
+      await delay(this.discoveryPollMs);
       const current = snapshotTranscriptFiles(this.agentConfig);
       const changed = [];
       for (const file of current.values()) {
@@ -202,7 +245,7 @@ export class NativeAgentController {
 
   async runMirror() {
     while (!this.stopped) {
-      await delay(MIRROR_POLL_MS);
+      await delay(this.mirrorPollMs);
       await this.syncOnce();
     }
   }
@@ -223,6 +266,11 @@ export class NativeAgentController {
     if (!this.agentConfig || this.stopped) return;
     const transcript = await this.#discoverTranscript(this.discoveryBaseline ?? new Map(), 1);
     if (!transcript) return;
+    if (this.transcriptPath !== transcript.path) {
+      this.partialLine = '';
+      this.fallbackMessageSeq = 0;
+      this.transcriptEpoch++;
+    }
     this.transcriptPath = transcript.path;
     this.lastKnownSize = transcript.offsetBytes ?? 0;
     this.lastMessageCount = transcript.offsetMessages ?? 0;
@@ -234,6 +282,8 @@ export class NativeAgentController {
       if (stat.size < this.lastKnownSize) {
         this.lastKnownSize = 0;
         this.partialLine = '';
+        this.fallbackMessageSeq = 0;
+        this.transcriptEpoch++;
       }
       if (stat.size === this.lastKnownSize) return;
 
@@ -251,7 +301,8 @@ export class NativeAgentController {
         } catch {
           continue;
         }
-        await this.#emitParsedMessages(this.parseTranscriptLine(parsed));
+        const recordKey = `${this.transcriptPath}:jsonl:${this.transcriptEpoch}:${this.fallbackMessageSeq++}`;
+        await this.#emitParsedMessages(this.parseTranscriptLine(parsed), recordKey);
       }
     } catch {
       // The agent may be writing the file; retry on the next poll.
@@ -263,20 +314,27 @@ export class NativeAgentController {
       const parsed = JSON.parse(readFileSync(this.transcriptPath, 'utf8'));
       const records = Array.isArray(parsed) ? parsed : parsed.messages;
       if (!Array.isArray(records)) return;
-      if (records.length < this.lastMessageCount) this.lastMessageCount = 0;
-      const next = records.slice(this.lastMessageCount);
+      if (records.length < this.lastMessageCount) {
+        this.lastMessageCount = 0;
+        this.transcriptEpoch++;
+      }
+      const baseIndex = this.lastMessageCount;
+      const next = records.slice(baseIndex);
       this.lastMessageCount = records.length;
-      for (const record of next) {
-        await this.#emitParsedMessages(this.parseTranscriptMessage(record));
+      for (const [index, record] of next.entries()) {
+        await this.#emitParsedMessages(this.parseTranscriptMessage(record), `${this.transcriptPath}:json:${this.transcriptEpoch}:${baseIndex + index}`);
       }
     } catch {
       // The JSON document may be mid-write; retry on the next poll.
     }
   }
 
-  async #emitParsedMessages(messages) {
+  async #emitParsedMessages(messages, recordKey) {
+    let partIndex = 0;
     for (const message of messages ?? []) {
-      const partKey = messageKey(message);
+      const fallbackKey = recordKey ? `${recordKey}:${partIndex}` : undefined;
+      partIndex++;
+      const partKey = messageKey(message, fallbackKey);
       if (this.emitted.has(partKey)) continue;
       this.emitted.set(partKey, true);
       if (message.role === 'user') {
@@ -285,6 +343,7 @@ export class NativeAgentController {
       }
       await this.#emitMessage(message);
       if (message.finalizesTurn) await this.#completeActiveTurn('completed');
+      else this.#scheduleImplicitCompletionIfReady(message);
     }
   }
 
@@ -293,6 +352,7 @@ export class NativeAgentController {
     const normalized = normalizePrompt(content);
     if (!normalized) return;
     if (this.#consumePendingWebEcho(normalized)) return;
+    if (this.activeTurnId) await this.#completeActiveTurn('completed');
     const result = await this.core.sendUserMessage(this.conversationId, content, 'terminal');
     const saved = result?.messages?.[0];
     this.activeTurnId = String(saved?.turnId ?? saved?.id ?? '') || undefined;
@@ -339,6 +399,7 @@ export class NativeAgentController {
     const owner = this.activeOwner ?? 'web';
     this.activeTurnId = undefined;
     this.activeOwner = undefined;
+    this.#clearImplicitCompletion(turnId);
     this.#forgetPendingWebEcho(turnId);
     this.#resolveTurnCompletion(turnId);
     await this.core.completeTurn(this.conversationId, turnId, status).catch(() => undefined);
@@ -347,9 +408,53 @@ export class NativeAgentController {
     }
   }
 
+  async #emitStartupError(content) {
+    if (this.startupErrorEmitted) return;
+    this.startupErrorEmitted = true;
+    await this.#emitMessage({
+      kind: 'error',
+      content,
+      status: 'failed',
+      payload: { agentType: this.agentType, startup: true },
+    }).catch(() => undefined);
+    if (this.activeTurnId) await this.#completeActiveTurn('failed').catch(() => undefined);
+    if (this.session?.id && typeof this.core.updateSession === 'function') {
+      this.session = await this.core.updateSession(this.session.id, { status: 'error' }).catch(() => this.session);
+    }
+  }
+
+  #scheduleImplicitCompletionIfReady(message) {
+    if (!this.activeTurnId || this.implicitTurnCompleteMs < 0) return;
+    const turnId = this.activeTurnId;
+    this.#clearImplicitCompletion(turnId);
+    if (message.kind !== 'text' || (message.role && message.role !== 'assistant')) return;
+    if (message.status && message.status !== 'completed') return;
+    const timer = setTimeout(() => {
+      if (this.activeTurnId === turnId) void this.#completeActiveTurn('completed');
+    }, this.implicitTurnCompleteMs);
+    this.implicitCompletionTimers.set(turnId, timer);
+  }
+
+  #clearImplicitCompletion(turnId) {
+    const timer = this.implicitCompletionTimers.get(turnId);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.implicitCompletionTimers.delete(turnId);
+  }
+
   async #waitUntilInputReady() {
     const delayMs = (this.inputReadyAt ?? 0) - Date.now();
     if (delayMs > 0) await delay(delayMs);
+  }
+
+  #scheduleStartupConfirmation(agentConfig) {
+    const input = agentConfig.startupConfirmInput;
+    if (!input || !this.paneId || typeof this.core.inputPane !== 'function') return;
+    const delayMs = nativeStartupConfirmDelayMs(this.env);
+    setTimeout(() => {
+      if (this.stopped || this.stopping) return;
+      void this.core.inputPane(this.paneId, input).catch(() => undefined);
+    }, delayMs);
   }
 
   #createTurnInjected(turnId) {
@@ -391,29 +496,36 @@ export class NativeAgentController {
   }
 
   async stop() {
+    this.stopping = true;
     this.stopped = true;
+    for (const timer of this.implicitCompletionTimers.values()) clearTimeout(timer);
+    this.implicitCompletionTimers.clear();
     await this.#completeActiveTurn('failed').catch(() => undefined);
     if (this.proc && !this.proc.killed) this.proc.kill?.();
     this.core.close?.();
   }
 }
 
-export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), env = process.env, model } = {}) {
+export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), env = process.env, model, permissionMode, passthroughArgs = [] } = {}) {
   const encodedPath = encodeProjectPath(projectPath);
   const modelArgs = nativeModelArgs(agentType, model);
+  const extraArgs = Array.isArray(passthroughArgs) ? passthroughArgs : [];
+  const mode = normalizePermissionMode(permissionMode);
 
   switch (agentType) {
     case 'claude': {
       const transcriptDir = join(homeDir, '.claude', 'projects', encodedPath);
+      const permissionArgs = mode === 'full-access' ? ['--dangerously-skip-permissions'] : [];
       return {
         command: env.EVCOD_CLAUDE_BIN ?? env.CLAUDE_BIN ?? 'claude',
-        args: ['--dangerously-skip-permissions', ...modelArgs, '--add-dir', projectPath],
+        args: [...permissionArgs, ...modelArgs, '--add-dir', projectPath, ...extraArgs],
         ensureDirs: [transcriptDir],
         searchRoots: [{ dir: transcriptDir, recursive: false }],
         extensions: ['.jsonl'],
         transcriptFormat: 'jsonl',
         parseTranscriptLine: normalizeClaudeTranscriptLine,
         inputReadyDelayMs: nativeInputReadyDelayMs(env),
+        startupConfirmInput: shouldAutoAcceptClaudeBypassWarning(env, mode) ? '2\r' : undefined,
         env: {},
       };
     }
@@ -422,7 +534,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
       const transcriptDir = join(homeDir, '.codex', 'sessions');
       return {
         command: env.EVCOD_CODEX_BIN ?? env.CODEX_BIN ?? 'codex',
-        args: modelArgs,
+        args: [...modelArgs, ...extraArgs],
         ensureDirs: [transcriptDir],
         searchRoots: [{ dir: transcriptDir, recursive: true }],
         extensions: ['.jsonl'],
@@ -439,7 +551,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
       const projectChatDir = join(geminiRoot, 'tmp', slug, 'chats');
       return {
         command: env.EVCOD_GEMINI_BIN ?? env.GEMINI_BIN ?? 'gemini',
-        args: modelArgs,
+        args: [...modelArgs, ...extraArgs],
         ensureDirs: [projectChatDir],
         searchRoots: [
           { dir: projectChatDir, recursive: false },
@@ -457,7 +569,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
       const transcriptDir = join(homeDir, '.qwen', 'projects', encodedPath, 'chats');
       return {
         command: env.EVCOD_QWEN_BIN ?? env.QWEN_BIN ?? 'qwen',
-        args: modelArgs,
+        args: [...modelArgs, ...extraArgs],
         ensureDirs: [transcriptDir],
         searchRoots: [{ dir: transcriptDir, recursive: false }],
         extensions: ['.jsonl'],
@@ -559,7 +671,8 @@ function slugify(value) {
   return String(value).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
 
-function messageKey(message) {
+function messageKey(message, fallbackKey) {
+  if (fallbackKey) return `${message.kind ?? 'text'}:${fallbackKey}`;
   if (message.key) return message.key;
   const payload = message.payload ?? {};
   const toolCallId = payload.toolCallId ?? payload.call_id ?? payload.id;
@@ -582,6 +695,36 @@ function terminalSubmit(value) {
 function nativeInputReadyDelayMs(env) {
   const parsed = Number.parseInt(env.EVCOD_NATIVE_INPUT_READY_DELAY_MS ?? '', 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_INPUT_READY_DELAY_MS;
+}
+
+function nativeImplicitTurnCompleteMs(env) {
+  const parsed = Number.parseInt(env.EVCOD_NATIVE_IMPLICIT_TURN_COMPLETE_MS ?? '', 10);
+  return Number.isFinite(parsed) ? parsed : DEFAULT_IMPLICIT_TURN_COMPLETE_MS;
+}
+
+function nativeDiscoveryPollMs(env) {
+  const parsed = Number.parseInt(env.EVCOD_NATIVE_DISCOVERY_POLL_MS ?? '', 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DISCOVERY_POLL_MS;
+}
+
+function nativeMirrorPollMs(env) {
+  const parsed = Number.parseInt(env.EVCOD_NATIVE_MIRROR_POLL_MS ?? '', 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : MIRROR_POLL_MS;
+}
+
+function nativeStartupConfirmDelayMs(env) {
+  const parsed = Number.parseInt(env.EVCOD_NATIVE_STARTUP_CONFIRM_DELAY_MS ?? '', 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_STARTUP_CONFIRM_DELAY_MS;
+}
+
+function normalizePermissionMode(value) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return ['full-access', 'ask-first', 'read-only'].includes(normalized) ? normalized : 'full-access';
+}
+
+function shouldAutoAcceptClaudeBypassWarning(env, mode) {
+  if (mode !== 'full-access') return false;
+  return String(env.EVCOD_CLAUDE_AUTO_ACCEPT_BYPASS_WARNING ?? '1') !== '0';
 }
 
 function incrementCount(map, key) {

@@ -485,6 +485,7 @@ function App() {
       projectId={activeProjectId}
       conversationId={activeViewConversationId}
       activePaneId={activePaneId}
+      conversations={conversations}
       events={events}
       onConversation={setActiveConversation}
       onPane={setActivePane}

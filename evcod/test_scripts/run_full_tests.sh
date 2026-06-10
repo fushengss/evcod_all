@@ -159,6 +159,7 @@ if [[ "$RUN_BROWSER" == "1" ]]; then
   EVCOD_CORE_URL="http://127.0.0.1:$CORE_PORT" EVCOD_WEB_URL="http://127.0.0.1:$WEB_PORT" npm --prefix "$ROOT/webui" run test:full-flow
   EVCOD_CORE_URL="http://127.0.0.1:$CORE_PORT" EVCOD_WEB_URL="http://127.0.0.1:$WEB_PORT" npm --prefix "$ROOT/webui" run test:feature-flow
   EVCOD_CORE_URL="http://127.0.0.1:$CORE_PORT" EVCOD_WEB_URL="http://127.0.0.1:$WEB_PORT" npm --prefix "$ROOT/webui" run test:agent-pane
+  EVCOD_CORE_URL="http://127.0.0.1:$CORE_PORT" EVCOD_WEB_URL="http://127.0.0.1:$WEB_PORT" npm --prefix "$ROOT/webui" run test:agent-all
 else
   echo "==> Skipping browser E2E tests (--no-browser)"
 fi

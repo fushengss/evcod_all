@@ -65,6 +65,24 @@ function titleCase(value) {
   return value ? `${value.slice(0, 1).toUpperCase()}${value.slice(1)}` : value;
 }
 
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function selectSession(page, title) {
+  const section = page.locator('.side-section').filter({
+    has: page.locator('.side-heading-toggle', { hasText: 'Sessions' }),
+  }).first();
+  await section.waitFor();
+  const toggle = section.locator('.side-heading-toggle').first();
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+    await toggle.click();
+  }
+  const row = section.getByRole('button', { name: new RegExp(escapeRegExp(title)) }).first();
+  await row.waitFor();
+  await row.click();
+}
+
 async function waitForNewPane(beforeIds) {
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
@@ -167,7 +185,7 @@ try {
     });
 
     await page.getByRole('button', { name: 'Sync' }).click();
-    await page.getByRole('button', { name: new RegExp(`Cancel ${agentId}`) }).click();
+    await selectSession(page, `Cancel ${agentId} ${runId}`);
     await expect(page.locator('.agent-state')).toContainText(new RegExp(`${agentId} / running`));
     await page.getByRole('textbox', { name: 'Send a prompt' }).fill(`${agentId} draft should not hide cancel`);
     const cancelButton = page.locator('.composer-send-button.cancel');

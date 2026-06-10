@@ -26,6 +26,15 @@ await exec('git', ['config', 'user.name', 'Full Flow'], { cwd: projectRoot });
 
 const pageErrors = [];
 
+async function ensureSideSectionOpen(page, label, visibleSelector) {
+  if ((await page.locator(visibleSelector).count()) > 0) return;
+  const toggle = page.locator('.side-heading-toggle', { hasText: label }).first();
+  if ((await toggle.count()) > 0) {
+    await toggle.click();
+  }
+  await page.locator(visibleSelector).first().waitFor();
+}
+
 try {
   browser = await chromium.launch({ channel: 'chrome', headless: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 920 } });
@@ -55,6 +64,7 @@ try {
 
   await page.goto(webBase, { waitUntil: 'domcontentloaded' });
   await page.locator('.samuxy-shell').waitFor();
+  await ensureSideSectionOpen(page, 'Add project', 'input[placeholder="Project name"]');
   await page.getByPlaceholder('Project name').fill(projectName);
   await page.getByRole('button', { name: 'Browse', exact: true }).click();
   const picker = page.locator('.directory-picker');

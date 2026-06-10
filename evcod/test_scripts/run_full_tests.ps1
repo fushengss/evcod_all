@@ -180,7 +180,7 @@ try {
     Invoke-Step 'Running browser E2E tests' {
       Invoke-WithEnv @{ EVCOD_CORE_URL = "http://127.0.0.1:$CorePort"; EVCOD_WEB_URL = "http://127.0.0.1:$WebPort"; EVCOD_API_KEY = $script:ApiKey } {
         $WebRoot = Join-Path $Root 'webui'
-        foreach ($Script in @('test:smoke', 'test:full-flow', 'test:feature-flow', 'test:agent-pane')) {
+        foreach ($Script in @('test:smoke', 'test:full-flow', 'test:feature-flow', 'test:agent-pane', 'test:agent-all')) {
           & npm.cmd --prefix $WebRoot run $Script
           if ($LASTEXITCODE -ne 0) { throw "$Script failed" }
         }

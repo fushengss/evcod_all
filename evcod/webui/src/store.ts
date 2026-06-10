@@ -115,24 +115,34 @@ export const useAppStore = create<AppStore>()(
         set({ activeCoreId: id, activeProjectId: undefined, activePaneId: undefined, activeConversationId: undefined, workspaceScope: 'host' }),
       setActiveView: (view) => set({ activeView: view }),
       setWorkspaceScope: (scope) => set({ workspaceScope: scope }),
-      setActiveProject: (id) => set({ activeProjectId: id, activePaneId: undefined, workspaceScope: id ? 'project' : 'host' }),
+      setActiveProject: (id) =>
+        set((state) => {
+          const workspaceScope = id ? 'project' : 'host';
+          if (state.activeProjectId === id && state.activePaneId === undefined && state.workspaceScope === workspaceScope) return state;
+          return { activeProjectId: id, activePaneId: undefined, workspaceScope };
+        }),
       setActivePane: (id) =>
         set((state) => {
           const paneView = id ? state.paneViews[id] : undefined;
           const fallbackMode: AppMode = state.mode === 'editor' ? 'terminal' : state.mode;
+          const nextConversationId = paneView?.conversationId;
+          const nextMode = paneView?.mode ?? fallbackMode;
+          if (state.activePaneId === id && state.activeConversationId === nextConversationId && state.mode === nextMode) return state;
           // The active conversation and mode follow the active pane so each pane
           // is an independent unit (terminal or chat) — switching panes never
           // leaks one pane's conversation into another.
           return {
             activePaneId: id,
-            activeConversationId: paneView?.conversationId,
-            mode: paneView?.mode ?? fallbackMode,
+            activeConversationId: nextConversationId,
+            mode: nextMode,
           };
         }),
       setActiveConversation: (id) =>
         set((state) => {
-          if (!state.activePaneId) return { activeConversationId: id };
+          if (!state.activePaneId) return state.activeConversationId === id ? state : { activeConversationId: id };
           const fallbackMode: AppMode = state.mode === 'editor' ? 'terminal' : state.mode;
+          const current = state.paneViews[state.activePaneId];
+          if (state.activeConversationId === id && current?.conversationId === id && (current?.mode ?? fallbackMode) === fallbackMode) return state;
           return {
             activeConversationId: id,
             paneViews: {
@@ -146,8 +156,9 @@ export const useAppStore = create<AppStore>()(
         }),
       setMode: (mode) =>
         set((state) => {
-          if (mode === 'editor') return { activeView: 'workspace', mode };
-          if (!state.activePaneId) return { activeView: 'workspace', mode };
+          if (mode === 'editor') return state.activeView === 'workspace' && state.mode === mode ? state : { activeView: 'workspace', mode };
+          if (!state.activePaneId) return state.activeView === 'workspace' && state.mode === mode ? state : { activeView: 'workspace', mode };
+          if (state.activeView === 'workspace' && state.mode === mode && state.paneViews[state.activePaneId]?.mode === mode) return state;
           return {
             activeView: 'workspace',
             mode,
@@ -161,28 +172,43 @@ export const useAppStore = create<AppStore>()(
           };
         }),
       setPaneMode: (paneId, mode) =>
-        set((state) => ({
-          activeView: 'workspace',
-          mode: state.activePaneId === paneId ? mode : state.mode,
-          paneViews: {
-            ...state.paneViews,
-            [paneId]: {
-              ...state.paneViews[paneId],
-              mode,
+        set((state) => {
+          const nextMode = state.activePaneId === paneId ? mode : state.mode;
+          if (state.activeView === 'workspace' && state.mode === nextMode && state.paneViews[paneId]?.mode === mode) return state;
+          return {
+            activeView: 'workspace',
+            mode: nextMode,
+            paneViews: {
+              ...state.paneViews,
+              [paneId]: {
+                ...state.paneViews[paneId],
+                mode,
+              },
             },
-          },
-        })),
+          };
+        }),
       setPaneConversation: (paneId, conversationId) =>
-        set((state) => ({
-          activeConversationId: state.activePaneId === paneId ? conversationId : state.activeConversationId,
-          paneViews: {
-            ...state.paneViews,
-            [paneId]: {
-              mode: state.paneViews[paneId]?.mode ?? state.mode,
-              conversationId,
+        set((state) => {
+          const nextActiveConversationId = state.activePaneId === paneId ? conversationId : state.activeConversationId;
+          const nextMode = state.paneViews[paneId]?.mode ?? state.mode;
+          if (
+            state.activeConversationId === nextActiveConversationId &&
+            state.paneViews[paneId]?.conversationId === conversationId &&
+            state.paneViews[paneId]?.mode === nextMode
+          ) {
+            return state;
+          }
+          return {
+            activeConversationId: nextActiveConversationId,
+            paneViews: {
+              ...state.paneViews,
+              [paneId]: {
+                mode: nextMode,
+                conversationId,
+              },
             },
-          },
-        })),
+          };
+        }),
       removePaneView: (paneId) =>
         set((state) => {
           const { [paneId]: _removed, ...paneViews } = state.paneViews;

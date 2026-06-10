@@ -47,6 +47,8 @@ export type EvcodStreamItem =
   | AssistantStreamItem
   | ThoughtStreamItem
   | ToolCallStreamItem
+  | TodoListStreamItem
+  | CompactionStreamItem
   | ActivityStreamItem
   | TurnFooterStreamItem;
 
@@ -93,6 +95,23 @@ export type ToolCallStreamItem = {
   output?: unknown;
   error?: unknown;
   detail: EvcodToolDetail;
+  metadata?: Record<string, unknown>;
+  turnId?: string;
+};
+
+export type TodoListStreamItem = {
+  kind: 'todo_list';
+  id: string;
+  timestamp: Date;
+  items: Array<{ text: string; completed: boolean }>;
+  turnId?: string;
+};
+
+export type CompactionStreamItem = {
+  kind: 'compaction';
+  id: string;
+  timestamp: Date;
+  summary: string;
   metadata?: Record<string, unknown>;
   turnId?: string;
 };

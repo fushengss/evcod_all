@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -91,6 +92,9 @@ func (r *Router) routes() {
 	r.mux.HandleFunc("/api/terminal/panes", r.terminalPanes)
 	r.mux.HandleFunc("/api/terminal/panes/", r.terminalPaneByID)
 	r.mux.HandleFunc("/api/agent/catalog", r.agentCatalog)
+	r.mux.HandleFunc("/api/agent/history", r.agentHistory)
+	r.mux.HandleFunc("/api/agent/history/import", r.agentHistoryImport)
+	r.mux.HandleFunc("/api/agent/launch", r.agentLaunch)
 	r.mux.HandleFunc("/api/agent/sessions", r.agentSessions)
 	r.mux.HandleFunc("/api/agent/sessions/", r.agentSessionByID)
 	r.mux.HandleFunc("/api/conversations", r.conversations)
@@ -100,11 +104,31 @@ func (r *Router) routes() {
 }
 
 func (r *Router) authorized(req *http.Request) bool {
-	token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+	return r.services.Keys.CheckAPIKey(requestToken(req))
+}
+
+func bearerToken(req *http.Request) string {
+	return strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+}
+
+func requestToken(req *http.Request) string {
+	token := bearerToken(req)
 	if token == "" {
 		token = req.URL.Query().Get("token")
 	}
-	return r.services.Keys.CheckAPIKey(token)
+	return token
+}
+
+func localCoreURL(bind string) string {
+	host, port, err := net.SplitHostPort(bind)
+	if err != nil {
+		return "http://" + bind
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + host + ":" + port
 }
 
 func (r *Router) capabilities() map[string]bool {
@@ -225,6 +249,40 @@ func (r *Router) agentCatalog(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"agents": r.services.Agent.Catalog()})
+}
+
+func (r *Router) agentHistory(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		methodNotAllowed(w)
+		return
+	}
+	writeJSON(w, map[string]any{"items": r.services.Agent.History(req.URL.Query().Get("projectId"))})
+}
+
+func (r *Router) agentHistoryImport(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	var body struct {
+		ProjectID string `json:"projectId"`
+		Path      string `json:"path"`
+		AgentType string `json:"agentType"`
+	}
+	if !decode(w, req, &body) {
+		return
+	}
+	messages, item, err := r.services.Agent.ImportHistory(body.Path, body.AgentType)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	conversation, saved, err := r.services.Chat.ImportConversation(body.ProjectID, "Imported "+item.AgentType+" history", messages)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeJSON(w, map[string]any{"conversation": conversation, "messages": saved, "history": item})
 }
 
 func (r *Router) projects(w http.ResponseWriter, req *http.Request) {
@@ -757,6 +815,58 @@ func (r *Router) agentSessions(w http.ResponseWriter, req *http.Request) {
 	default:
 		methodNotAllowed(w)
 	}
+}
+
+func (r *Router) agentLaunch(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	var body struct {
+		ConversationID string `json:"conversationId"`
+		PaneID         string `json:"paneId"`
+		AgentType      string `json:"agentType"`
+		Model          string `json:"model"`
+		PermissionMode string `json:"permissionMode"`
+	}
+	if !decode(w, req, &body) {
+		return
+	}
+	if strings.TrimSpace(body.PaneID) == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "paneId is required")
+		return
+	}
+	session, err := r.services.Agent.Bind(body.ConversationID, body.PaneID, body.AgentType)
+	if err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	args := []string{
+		"evcod-warp",
+		session.AgentType,
+		"--core",
+		localCoreURL(r.cfg.Bind),
+		"--api-key",
+		requestToken(req),
+		"--conversation",
+		session.ConversationID,
+		"--terminal",
+	}
+	if body.PaneID != "" {
+		args = append(args, "--pane", body.PaneID)
+	}
+	if strings.TrimSpace(body.Model) != "" {
+		args = append(args, "--model", strings.TrimSpace(body.Model))
+	}
+	if strings.TrimSpace(body.PermissionMode) != "" {
+		args = append(args, "--permission-mode", strings.TrimSpace(body.PermissionMode))
+	}
+	command := r.services.Terminal.ShellCommand(args)
+	if err := r.services.Terminal.Input(body.PaneID, command+"\r"); err != nil {
+		writeResult(w, nil, err)
+		return
+	}
+	writeJSON(w, map[string]any{"session": session, "command": command})
 }
 
 func (r *Router) agentSessionByID(w http.ResponseWriter, req *http.Request) {

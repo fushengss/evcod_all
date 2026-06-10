@@ -94,6 +94,74 @@ test('normalizes Claude transcript assistant, tool result, and usage records', (
   assert.equal(usage[0].finalizesTurn, true);
 });
 
+test('normalizes TodoWrite and compaction records into semantic chat items', () => {
+  const claudeTodo = normalizeClaudeTranscriptLine({
+    type: 'assistant',
+    message: {
+      content: [
+        {
+          type: 'tool_use',
+          id: 'todo-1',
+          name: 'TodoWrite',
+          input: {
+            todos: [
+              { content: 'Inspect sync path', status: 'completed' },
+              { content: 'Verify terminal echo', status: 'pending' },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  assert.equal(claudeTodo[0].kind, 'todo_list');
+  assert.equal(claudeTodo[0].payload.items.length, 2);
+  assert.equal(claudeTodo[0].payload.items[0].completed, true);
+  assert(claudeTodo[0].content.includes('[ ] Verify terminal echo'));
+
+  const acpTodo = normalizeAcpNotification({
+    method: 'session/update',
+    params: { update: { kind: 'todo_list', items: ['Bind relay first', { text: 'Mirror transcript', completed: true }] } },
+  });
+  assert.equal(acpTodo[0].kind, 'todo_list');
+  assert.equal(acpTodo[0].payload.items[1].text, 'Mirror transcript');
+
+  const compaction = normalizeAcpNotification({
+    method: 'session/update',
+    params: { update: { kind: 'compaction', summary: 'Older turns summarized' } },
+  });
+  assert.equal(compaction[0].kind, 'compaction');
+  assert.equal(compaction[0].role, 'system');
+  assert.equal(compaction[0].content, 'Older turns summarized');
+});
+
+test('normalizes permission request records into visible chat items', () => {
+  const messages = normalizeAcpNotification({
+    method: 'session/update',
+    params: { update: { kind: 'permission_requested', title: 'Approve shell command', command: 'npm test' } },
+  });
+  assert.equal(messages[0].kind, 'permission');
+  assert.equal(messages[0].role, 'system');
+  assert.equal(messages[0].status, 'streaming');
+  assert(messages[0].content.includes('Approve shell command'));
+  assert.equal(messages[0].payload.timelineType, 'permission_request');
+});
+
+test('normalizes Codex TodoWrite function calls as todo lists', () => {
+  const messages = normalizeCodexTranscriptLine({
+    type: 'response_item',
+    timestamp: 'todo-1',
+    payload: {
+      type: 'function_call',
+      call_id: 'call-todo',
+      name: 'TodoWrite',
+      arguments: JSON.stringify({ todos: [{ content: 'Queue pending prompts', status: 'completed' }] }),
+    },
+  });
+  assert.equal(messages[0].kind, 'todo_list');
+  assert.equal(messages[0].payload.items[0].text, 'Queue pending prompts');
+  assert.equal(messages[0].payload.items[0].completed, true);
+});
+
 test('normalizes Codex rollout transcript records', () => {
   const user = normalizeCodexTranscriptLine({
     type: 'event_msg',
@@ -160,6 +228,14 @@ test('normalizes Codex event_msg assistant records from transcripts', () => {
   assert.equal(reasoning[0].kind, 'reasoning');
   assert.equal(reasoning[0].content, 'thinking event text');
   assert.equal(reasoning[0].status, 'completed');
+
+  const assistantAlias = normalizeCodexTranscriptLine({
+    type: 'event_msg',
+    timestamp: 'a2',
+    payload: { type: 'assistant_message', message: 'assistant alias text' },
+  });
+  assert.equal(assistantAlias[0].kind, 'text');
+  assert.equal(assistantAlias[0].content, 'assistant alias text');
 
   const failed = normalizeCodexTranscriptLine({
     type: 'event_msg',

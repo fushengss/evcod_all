@@ -1,7 +1,9 @@
 import type { EvcodStreamItem } from '../../chat/streamTypes';
 import { ActivityLog } from './ActivityLog';
 import { AssistantMessage } from './AssistantMessage';
+import { CompactionLog } from './CompactionLog';
 import { ThoughtBadge } from './ThoughtBadge';
+import { TodoListCard } from './TodoListCard';
 import { ToolCallBadge } from './ToolCallBadge';
 import { TurnFooter } from './TurnFooter';
 import { UserMessageBubble } from './UserMessageBubble';
@@ -23,6 +25,12 @@ export function ChatStreamView({ items, onOpenFile }: { items: EvcodStreamItem[]
         }
         if (item.kind === 'tool_call') {
           return <ToolCallBadge key={item.id} item={item} isLastInSequence={next?.kind !== 'tool_call'} />;
+        }
+        if (item.kind === 'todo_list') {
+          return <TodoListCard key={item.id} item={item} />;
+        }
+        if (item.kind === 'compaction') {
+          return <CompactionLog key={item.id} item={item} />;
         }
         if (item.kind === 'turn_footer') {
           return <TurnFooter key={item.id} item={item} />;

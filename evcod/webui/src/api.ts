@@ -1,5 +1,6 @@
 import type {
   AgentCatalog,
+  AgentHistoryItem,
   AgentSession,
   ChatMessage,
   CoreConnection,
@@ -405,8 +406,29 @@ export class CoreApi {
     return this.request<AgentCatalog>('/api/agent/catalog');
   }
 
+  agentHistory(projectId?: string) {
+    const params = new URLSearchParams();
+    if (projectId) params.set('projectId', projectId);
+    const query = params.toString();
+    return this.request<{ items: AgentHistoryItem[] }>(`/api/agent/history${query ? `?${query}` : ''}`);
+  }
+
+  importAgentHistory(input: { projectId?: string; path: string; agentType: string }) {
+    return this.request<{ conversation: Conversation; messages: ChatMessage[]; history: AgentHistoryItem }>('/api/agent/history/import', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
   bindAgentSession(input: { conversationId: string; paneId?: string; agentType: string }) {
     return this.request<AgentSession>('/api/agent/sessions', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  launchAgent(input: { conversationId: string; paneId: string; agentType: string; model?: string; permissionMode?: string }) {
+    return this.request<{ session: AgentSession; command: string }>('/api/agent/launch', {
       method: 'POST',
       body: JSON.stringify(input),
     });
@@ -426,30 +448,8 @@ export class CoreApi {
     });
   }
 
-  agentCommand(agentType: string, conversationId: string, paneId?: string, model?: string) {
-    const args = [
-      'evcod-warp',
-      agentType,
-      '--core',
-      this.core.endpoint,
-      '--api-key',
-      this.core.apiKey,
-      '--conversation',
-      conversationId,
-      '--terminal',
-    ];
-    if (paneId) args.push('--pane', paneId);
-    if (model) args.push('--model', model);
-    return args.map(shellQuote).join(' ');
-  }
-
   wsUrl() {
     const endpoint = this.core.endpoint.replace(/^http/, 'ws').replace(/\/$/, '');
     return `${endpoint}/ws/rpc?token=${encodeURIComponent(this.core.apiKey)}`;
   }
-}
-
-function shellQuote(value: string) {
-  if (/^[A-Za-z0-9_./:=@-]+$/.test(value)) return value;
-  return `"${value.replace(/(["`$\\])/g, '\\$1')}"`;
 }

@@ -103,19 +103,24 @@ async function runOpencodeTui(core, options) {
   await mirror.catch(() => undefined);
 }
 
-async function runNativeAgent(core, agentType, options) {
+export async function runNativeAgent(core, agentType, options) {
   const controller = new NativeAgentController({
     core,
     conversationId: options.conversationId,
     paneId: options.paneId ?? process.env.EVCOD_PANE_ID,
     agentType,
-    projectPath: process.cwd(),
+    projectPath: options.projectPath ?? process.cwd(),
     model: options.model,
+    permissionMode: options.permissionMode,
+    passthroughArgs: options.passthrough,
+    homeDir: options.homeDir,
+    env: options.env ?? process.env,
+    spawnImpl: options.spawnImpl,
   });
-  const { transcriptPath } = await controller.start();
+  const { transcriptPath } = await controller.start({ waitForTranscript: false });
   const socket = controller.subscribe();
   await waitForSocketOpen(socket);
-  console.error(`evcod-warp ${agentType} bound to conversation ${controller.conversationId} (transcript: ${transcriptPath})`);
+  console.error(`evcod-warp ${agentType} bound to conversation ${controller.conversationId} (transcript: ${transcriptPath ?? 'discovering'})`);
   // Catch up pending, then mirror in background (the native CLI owns stdio).
   void controller.catchUpPending();
   await controller.runMirror();
@@ -183,6 +188,9 @@ function parseArgs(argv) {
       case '--model':
         out.model = rest.shift();
         break;
+      case '--permission-mode':
+        out.permissionMode = rest.shift();
+        break;
       case '--prompt':
         out.prompt = rest.shift() ?? '';
         break;
@@ -221,6 +229,7 @@ Options:
   --project <id>           Create conversation under project
   --pane <id>              Bind terminal pane
   --model <model>          Model id. OpenCode accepts provider/model.
+  --permission-mode <mode> Permission mode: full-access, ask-first, read-only
   --prompt <text>          Send one prompt and exit
   --terminal               Read prompts from stdin
   --list                   List agents

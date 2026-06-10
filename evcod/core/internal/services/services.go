@@ -1,9 +1,11 @@
 package services
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -935,6 +937,10 @@ func (s *TerminalService) Input(id, data string) error {
 	return nil
 }
 
+func (s *TerminalService) ShellCommand(args []string) string {
+	return shellCommandForOS(args, runtime.GOOS)
+}
+
 func normalizeTerminalInputForHost(data string) string {
 	return normalizeTerminalInputForOS(data, runtime.GOOS)
 }
@@ -953,6 +959,69 @@ func normalizeTerminalInputForOS(data, goos string) string {
 		builder.WriteRune(char)
 	}
 	return builder.String()
+}
+
+func shellCommandForOS(args []string, goos string) string {
+	quoted := make([]string, 0, len(args))
+	for _, arg := range args {
+		if goos == "windows" {
+			quoted = append(quoted, quoteCmdArg(arg))
+		} else {
+			quoted = append(quoted, quoteShArg(arg))
+		}
+	}
+	return strings.Join(quoted, " ")
+}
+
+func quoteCmdArg(value string) string {
+	if value == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(value, " \t\n\r\"&|<>^()%!") {
+		return value
+	}
+	var builder strings.Builder
+	builder.WriteByte('"')
+	backslashes := 0
+	for _, char := range value {
+		switch char {
+		case '\\':
+			backslashes++
+		case '"':
+			builder.WriteString(strings.Repeat(`\`, backslashes*2+1))
+			builder.WriteRune(char)
+			backslashes = 0
+		default:
+			if backslashes > 0 {
+				builder.WriteString(strings.Repeat(`\`, backslashes))
+				backslashes = 0
+			}
+			if strings.ContainsRune("&|<>^%!", char) {
+				builder.WriteByte('^')
+			}
+			builder.WriteRune(char)
+		}
+	}
+	if backslashes > 0 {
+		builder.WriteString(strings.Repeat(`\`, backslashes*2))
+	}
+	builder.WriteByte('"')
+	return builder.String()
+}
+
+func quoteShArg(value string) string {
+	if value == "" {
+		return "''"
+	}
+	if strings.IndexFunc(value, func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z') &&
+			!(r >= 'a' && r <= 'z') &&
+			!(r >= '0' && r <= '9') &&
+			!strings.ContainsRune("_./:=@+-", r)
+	}) < 0 {
+		return value
+	}
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 func (s *TerminalService) emitTerminalOutput(id string, frame []byte) error {
@@ -1117,6 +1186,40 @@ func (s *ChatService) Messages(conversationID string) []domain.ChatMessage {
 	return s.store.Messages(conversationID)
 }
 
+func (s *ChatService) ImportConversation(projectID, title string, messages []domain.ChatMessage) (domain.Conversation, []domain.ChatMessage, error) {
+	conversation, err := s.CreateConversation(projectID, title)
+	if err != nil {
+		return domain.Conversation{}, nil, err
+	}
+	now := store.Now()
+	for i := range messages {
+		if messages[i].ID == "" {
+			messages[i].ID = store.ID()
+		}
+		messages[i].ConversationID = conversation.ID
+		if messages[i].CreatedAt == "" {
+			messages[i].CreatedAt = now
+		}
+		if messages[i].Kind == "" {
+			messages[i].Kind = "text"
+		}
+		if messages[i].Status == "" {
+			messages[i].Status = "completed"
+		}
+		if messages[i].Source == "" {
+			messages[i].Source = "terminal"
+		}
+	}
+	saved, err := s.store.AddMessages(messages...)
+	if err != nil {
+		return domain.Conversation{}, nil, err
+	}
+	for _, message := range saved {
+		s.events.Publish("message.stream", map[string]any{"conversationId": conversation.ID, "message": message, "timestamp": store.Now()})
+	}
+	return conversation, saved, nil
+}
+
 func (s *ChatService) Send(conversationID, content, source string, payload map[string]any) (map[string]any, error) {
 	if _, ok := s.store.Conversation(conversationID); !ok {
 		return nil, errors.New("conversation not found")
@@ -1249,6 +1352,37 @@ type AgentService struct {
 	events *events.Hub
 }
 
+func (s *AgentService) History(projectID string) []domain.AgentHistoryItem {
+	projectPath := ""
+	if projectID != "" {
+		if project, ok := s.store.Project(projectID); ok {
+			projectPath = project.Path
+		}
+	}
+	items := scanAgentHistory(projectPath)
+	sort.Slice(items, func(i, j int) bool { return items[i].UpdatedAt > items[j].UpdatedAt })
+	if len(items) > 100 {
+		return items[:100]
+	}
+	return items
+}
+
+func (s *AgentService) ImportHistory(path, agentType string) ([]domain.ChatMessage, domain.AgentHistoryItem, error) {
+	item, ok := agentHistoryItemForPath(path, agentType)
+	if !ok {
+		return nil, domain.AgentHistoryItem{}, errors.New("agent history path is not allowed")
+	}
+	messages, err := parseAgentHistoryMessages(item.AgentType, item.Path)
+	if err != nil {
+		return nil, domain.AgentHistoryItem{}, err
+	}
+	if len(messages) == 0 {
+		return nil, domain.AgentHistoryItem{}, errors.New("no importable messages found")
+	}
+	item.MessageCount = len(messages)
+	return messages, item, nil
+}
+
 func (s *AgentService) Sessions(conversationID string) []domain.AgentSession {
 	return s.store.AgentSessions(conversationID)
 }
@@ -1377,6 +1511,417 @@ func (s *AgentService) Cancel(id, owner string) (domain.AgentSession, error) {
 
 func (s *AgentService) publishSession(event string, session domain.AgentSession) {
 	s.events.Publish(event, map[string]any{"conversationId": session.ConversationID, "session": session, "timestamp": store.Now()})
+}
+
+func scanAgentHistory(projectPath string) []domain.AgentHistoryItem {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	projectPath = cleanOptionalPath(projectPath)
+	items := []domain.AgentHistoryItem{}
+	if projectPath != "" {
+		encoded := encodeAgentProjectPath(projectPath)
+		items = append(items, scanAgentHistoryDir("claude", filepath.Join(home, ".claude", "projects", encoded), []string{".jsonl"}, projectPath)...)
+		items = append(items, scanAgentHistoryDir("qwen", filepath.Join(home, ".qwen", "projects", encoded, "chats"), []string{".jsonl"}, projectPath)...)
+		if slug := geminiProjectSlugForPath(home, projectPath); slug != "" {
+			items = append(items, scanAgentHistoryDir("gemini", filepath.Join(home, ".gemini", "tmp", slug, "chats"), []string{".json"}, projectPath)...)
+		}
+	} else {
+		items = append(items, scanAgentHistoryDir("claude", filepath.Join(home, ".claude", "projects"), []string{".jsonl"}, "")...)
+		items = append(items, scanAgentHistoryDir("qwen", filepath.Join(home, ".qwen", "projects"), []string{".jsonl"}, "")...)
+		items = append(items, scanAgentHistoryDir("gemini", filepath.Join(home, ".gemini", "tmp"), []string{".json"}, "")...)
+	}
+	items = append(items, scanCodexHistory(filepath.Join(home, ".codex", "sessions"), projectPath)...)
+	return items
+}
+
+func scanAgentHistoryDir(agentType, root string, extensions []string, projectPath string) []domain.AgentHistoryItem {
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	allowed := map[string]bool{}
+	for _, ext := range extensions {
+		allowed[strings.ToLower(ext)] = true
+	}
+	items := []domain.AgentHistoryItem{}
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !allowed[strings.ToLower(filepath.Ext(path))] {
+			return nil
+		}
+		if item, ok := agentHistoryItem(agentType, path, projectPath); ok {
+			items = append(items, item)
+		}
+		return nil
+	})
+	return items
+}
+
+func scanCodexHistory(root, projectPath string) []domain.AgentHistoryItem {
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	items := []domain.AgentHistoryItem{}
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || strings.ToLower(filepath.Ext(path)) != ".jsonl" {
+			return nil
+		}
+		cwd := codexHistoryCWD(path)
+		if projectPath != "" && cwd != "" && !samePath(cwd, projectPath) {
+			return nil
+		}
+		if projectPath != "" && cwd == "" {
+			return nil
+		}
+		if item, ok := agentHistoryItem("codex", path, cwd); ok {
+			items = append(items, item)
+		}
+		return nil
+	})
+	return items
+}
+
+func agentHistoryItemForPath(path, agentType string) (domain.AgentHistoryItem, bool) {
+	abs, err := filepath.Abs(path)
+	if err != nil || !isAllowedAgentHistoryPath(abs) {
+		return domain.AgentHistoryItem{}, false
+	}
+	return agentHistoryItem(firstNonEmpty(agentType, inferAgentTypeFromHistoryPath(abs)), abs, "")
+}
+
+func agentHistoryItem(agentType, path, projectPath string) (domain.AgentHistoryItem, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return domain.AgentHistoryItem{}, false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return domain.AgentHistoryItem{}, false
+	}
+	updatedAt := info.ModTime().UTC().Format(time.RFC3339Nano)
+	return domain.AgentHistoryItem{
+		ID:           base64.RawURLEncoding.EncodeToString([]byte(agentType + "\x00" + abs)),
+		AgentType:    agentType,
+		Path:         abs,
+		Title:        strings.TrimSuffix(filepath.Base(abs), filepath.Ext(abs)),
+		UpdatedAt:    updatedAt,
+		MessageCount: countHistoryMessages(abs),
+		ProjectPath:  projectPath,
+	}, true
+}
+
+func isAllowedAgentHistoryPath(path string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return false
+	}
+	roots := []string{
+		filepath.Join(home, ".claude", "projects"),
+		filepath.Join(home, ".codex", "sessions"),
+		filepath.Join(home, ".qwen", "projects"),
+		filepath.Join(home, ".gemini", "tmp"),
+	}
+	for _, root := range roots {
+		if pathWithin(path, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseAgentHistoryMessages(agentType, path string) ([]domain.ChatMessage, error) {
+	if strings.EqualFold(filepath.Ext(path), ".json") {
+		return parseJsonAgentHistory(agentType, path)
+	}
+	return parseJsonlAgentHistory(agentType, path)
+}
+
+func parseJsonlAgentHistory(agentType, path string) ([]domain.ChatMessage, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	out := []domain.ChatMessage{}
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		var record map[string]any
+		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
+			continue
+		}
+		out = append(out, messagesFromHistoryRecord(agentType, record)...)
+		if len(out) >= 500 {
+			break
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func parseJsonAgentHistory(agentType, path string) ([]domain.ChatMessage, error) {
+	bytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var parsed any
+	if err := json.Unmarshal(bytes, &parsed); err != nil {
+		return nil, err
+	}
+	records, ok := parsed.([]any)
+	if !ok {
+		if obj, ok := parsed.(map[string]any); ok {
+			records, _ = obj["messages"].([]any)
+		}
+	}
+	out := []domain.ChatMessage{}
+	for _, item := range records {
+		if record, ok := item.(map[string]any); ok {
+			out = append(out, messagesFromHistoryRecord(agentType, record)...)
+		}
+		if len(out) >= 500 {
+			break
+		}
+	}
+	return out, nil
+}
+
+func messagesFromHistoryRecord(agentType string, record map[string]any) []domain.ChatMessage {
+	switch agentType {
+	case "claude":
+		return claudeHistoryMessages(record)
+	case "codex":
+		return codexHistoryMessages(record)
+	case "qwen":
+		return qwenHistoryMessages(record)
+	case "gemini":
+		return geminiHistoryMessages(record)
+	default:
+		return genericHistoryMessages(record)
+	}
+}
+
+func claudeHistoryMessages(record map[string]any) []domain.ChatMessage {
+	msg, _ := record["message"].(map[string]any)
+	content := msg["content"]
+	switch record["type"] {
+	case "user":
+		if text := historyText(content); text != "" {
+			return []domain.ChatMessage{{Role: "user", Content: text}}
+		}
+	case "assistant":
+		if text := historyText(content); text != "" {
+			return []domain.ChatMessage{{Role: "assistant", Content: text, Source: "agent"}}
+		}
+	}
+	return nil
+}
+
+func codexHistoryMessages(record map[string]any) []domain.ChatMessage {
+	payload, _ := record["payload"].(map[string]any)
+	if record["type"] == "event_msg" {
+		switch payload["type"] {
+		case "user_message":
+			if text := historyText(firstAny(payload["message"], payload["text"], payload["content"])); text != "" {
+				return []domain.ChatMessage{{Role: "user", Content: text}}
+			}
+		case "agent_message", "agent_message_delta", "assistant_message", "assistant_message_delta":
+			if text := historyText(firstAny(payload["message"], payload["text"], payload["content"], payload["delta"])); text != "" {
+				return []domain.ChatMessage{{Role: "assistant", Content: text, Source: "agent"}}
+			}
+		}
+	}
+	if record["type"] == "response_item" && payload["type"] == "message" {
+		role := fmt.Sprint(payload["role"])
+		if role == "developer" {
+			return nil
+		}
+		if text := historyText(payload["content"]); text != "" {
+			if role != "user" {
+				role = "assistant"
+			}
+			source := "terminal"
+			if role == "assistant" {
+				source = "agent"
+			}
+			return []domain.ChatMessage{{Role: role, Content: text, Source: source}}
+		}
+	}
+	return nil
+}
+
+func qwenHistoryMessages(record map[string]any) []domain.ChatMessage {
+	msg, _ := record["message"].(map[string]any)
+	role := fmt.Sprint(firstAny(record["type"], msg["role"]))
+	text := historyText(msg["parts"])
+	if text == "" {
+		return nil
+	}
+	if role == "user" {
+		return []domain.ChatMessage{{Role: "user", Content: text}}
+	}
+	return []domain.ChatMessage{{Role: "assistant", Content: text, Source: "agent"}}
+}
+
+func geminiHistoryMessages(record map[string]any) []domain.ChatMessage {
+	role := fmt.Sprint(firstAny(record["type"], record["role"]))
+	text := historyText(record["content"])
+	if text == "" {
+		return nil
+	}
+	if role == "user" {
+		return []domain.ChatMessage{{Role: "user", Content: text}}
+	}
+	return []domain.ChatMessage{{Role: "assistant", Content: text, Source: "agent"}}
+}
+
+func genericHistoryMessages(record map[string]any) []domain.ChatMessage {
+	if text := historyText(firstAny(record["content"], record["message"], record["text"])); text != "" {
+		return []domain.ChatMessage{{Role: "assistant", Content: text, Source: "agent"}}
+	}
+	return nil
+}
+
+func historyText(value any) string {
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case []any:
+		parts := []string{}
+		for _, item := range v {
+			if text := historyText(item); text != "" {
+				parts = append(parts, text)
+			}
+		}
+		return strings.Join(parts, "\n")
+	case map[string]any:
+		return historyText(firstAny(v["text"], v["message"], v["delta"], v["content"], v["thinking"]))
+	default:
+		return ""
+	}
+}
+
+func countHistoryMessages(path string) int {
+	messages, err := parseAgentHistoryMessages(inferAgentTypeFromHistoryPath(path), path)
+	if err != nil {
+		return 0
+	}
+	return len(messages)
+}
+
+func codexHistoryCWD(path string) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64*1024), 512*1024)
+	for scanner.Scan() {
+		var record map[string]any
+		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
+			continue
+		}
+		if record["type"] == "session_meta" {
+			return cleanOptionalPath(fmt.Sprint(record["cwd"]))
+		}
+	}
+	return ""
+}
+
+func geminiProjectSlugForPath(home, projectPath string) string {
+	bytes, err := os.ReadFile(filepath.Join(home, ".gemini", "projects.json"))
+	if err != nil {
+		return ""
+	}
+	var parsed struct {
+		Projects map[string]string `json:"projects"`
+	}
+	if err := json.Unmarshal(bytes, &parsed); err != nil {
+		return ""
+	}
+	for path, slug := range parsed.Projects {
+		if samePath(path, projectPath) {
+			return slug
+		}
+	}
+	return ""
+}
+
+func inferAgentTypeFromHistoryPath(path string) string {
+	normalized := strings.ToLower(filepath.ToSlash(path))
+	switch {
+	case strings.Contains(normalized, "/.claude/"):
+		return "claude"
+	case strings.Contains(normalized, "/.codex/"):
+		return "codex"
+	case strings.Contains(normalized, "/.qwen/"):
+		return "qwen"
+	case strings.Contains(normalized, "/.gemini/"):
+		return "gemini"
+	default:
+		return "agent"
+	}
+}
+
+func encodeAgentProjectPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	var builder strings.Builder
+	for _, char := range abs {
+		if (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9') {
+			builder.WriteRune(char)
+		} else {
+			builder.WriteByte('-')
+		}
+	}
+	return builder.String()
+}
+
+func cleanOptionalPath(path string) string {
+	if path == "" || path == "<nil>" {
+		return ""
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	return abs
+}
+
+func pathWithin(path, root string) bool {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	if samePath(absPath, absRoot) {
+		return true
+	}
+	rel, err := filepath.Rel(absRoot, absPath)
+	return err == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel)
+}
+
+func firstAny(values ...any) any {
+	for _, value := range values {
+		if value == nil {
+			continue
+		}
+		if text, ok := value.(string); ok && text == "" {
+			continue
+		}
+		return value
+	}
+	return nil
 }
 
 func projectRoot(st *store.Store, projectID, worktreeID string) (string, error) {

@@ -225,3 +225,86 @@ test('opencode cancel aborts the server and releases the active turn as canceled
   assert.deepEqual(calls.find((call) => call[0] === 'completeTurn'), ['completeTurn', 'conversation-1', 'turn-1', 'canceled']);
   assert.deepEqual(calls.find((call) => call[0] === 'releaseLock'), ['releaseLock', 'session-1', 'web', 'idle']);
 });
+
+test('opencode catchUpPending replays every pending web prompt after the last assistant message', async () => {
+  const prompts = [];
+  const core = {
+    async listMessages() {
+      return [
+        { id: 'old-user', role: 'user', turnId: 'old-turn', content: 'already answered', source: 'web' },
+        { id: 'old-assistant', role: 'assistant', turnId: 'old-turn', content: 'done', source: 'agent' },
+        { id: 'user-1', role: 'user', turnId: 'turn-1', content: 'first pending', source: 'web' },
+        { id: 'user-2', role: 'user', turnId: 'turn-2', content: 'second pending', source: 'web' },
+      ];
+    },
+    close() {},
+  };
+  const controller = new OpencodeTuiController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    projectId: 'project-1',
+    cwd: process.cwd(),
+  });
+  controller.promptFromChat = async (prompt, turnId, source) => {
+    prompts.push([prompt, turnId, source]);
+  };
+
+  await controller.catchUpPending();
+  await controller.turnQueue;
+
+  assert.deepEqual(prompts, [
+    ['first pending', 'turn-1', 'web'],
+    ['second pending', 'turn-2', 'web'],
+  ]);
+});
+
+test('opencode relay web turns run through one serialized queue', async () => {
+  const calls = [];
+  let relayHandler;
+  let concurrent = 0;
+  let maxConcurrent = 0;
+  const core = {
+    subscribe(handler) {
+      relayHandler = handler;
+      return { readyState: 1, addEventListener() {}, close() {} };
+    },
+    close() {},
+  };
+  const controller = new OpencodeTuiController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    projectId: 'project-1',
+    cwd: process.cwd(),
+  });
+  controller.promptFromChat = async (prompt, turnId, source) => {
+    concurrent += 1;
+    maxConcurrent = Math.max(maxConcurrent, concurrent);
+    calls.push(['start', prompt, turnId, source]);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 5));
+    calls.push(['end', prompt, turnId, source]);
+    concurrent -= 1;
+  };
+
+  controller.subscribe();
+  relayHandler({
+    type: 'event',
+    event: 'turn.requested',
+    payload: { conversationId: 'conversation-1', turnId: 'turn-1', source: 'web', message: { content: 'first', source: 'web' } },
+  });
+  relayHandler({
+    type: 'event',
+    event: 'turn.requested',
+    payload: { conversationId: 'conversation-1', turnId: 'turn-2', source: 'web', message: { content: 'second', source: 'web' } },
+  });
+  await controller.turnQueue;
+
+  assert.equal(maxConcurrent, 1);
+  assert.deepEqual(calls, [
+    ['start', 'first', 'turn-1', 'web'],
+    ['end', 'first', 'turn-1', 'web'],
+    ['start', 'second', 'turn-2', 'web'],
+    ['end', 'second', 'turn-2', 'web'],
+  ]);
+});

@@ -8,7 +8,6 @@ const apiKey = (process.env.EVCOD_API_KEY ?? (await readFile(keyPath, 'utf8'))).
 const coreBase = process.env.EVCOD_CORE_URL ?? 'http://127.0.0.1:10065';
 const webBase = process.env.EVCOD_WEB_URL ?? 'http://127.0.0.1:10066';
 const projectRoot = resolve(fileURLToPath(new URL(`../../.tmp/agent-pane-flow-${Date.now()}`, import.meta.url)));
-const warpBin = fileURLToPath(new URL('../../../evcod_warp/bin/evcod-warp.js', import.meta.url)).replace(/\\/g, '/');
 const headers = { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' };
 
 function assert(condition, message) {
@@ -46,9 +45,22 @@ async function waitForPaneText(paneId, expected) {
   throw new Error(`Timed out waiting for terminal text: ${expected}`);
 }
 
-function shellQuote(value) {
-  if (/^[A-Za-z0-9_./:=@-]+$/.test(value)) return value;
-  return `"${value.replace(/(["`$\\])/g, '\\$1')}"`;
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function selectSession(page, title) {
+  const section = page.locator('.side-section').filter({
+    has: page.locator('.side-heading-toggle', { hasText: 'Sessions' }),
+  }).first();
+  await section.waitFor();
+  const toggle = section.locator('.side-heading-toggle').first();
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+    await toggle.click();
+  }
+  const row = section.getByRole('button', { name: new RegExp(escapeRegExp(title)) }).first();
+  await row.waitFor();
+  await row.click();
 }
 
 let browser;
@@ -117,29 +129,13 @@ try {
     method: 'POST',
     body: JSON.stringify({ projectId: project.id, title: 'Fake pane fixture' }),
   });
-  const fakeCommand = [
-    'node',
-    warpBin,
-    'fake',
-    '--core',
-    coreBase,
-    '--api-key',
-    apiKey,
-    '--conversation',
-    fakeConversation.id,
-    '--terminal',
-    '--pane',
-    paneA.id,
-  ]
-    .map(shellQuote)
-    .join(' ');
-  await api(`/api/terminal/panes/${paneA.id}/input`, {
+  await api('/api/agent/launch', {
     method: 'POST',
-    body: JSON.stringify({ data: `${fakeCommand}\r`, encoding: 'utf8' }),
+    body: JSON.stringify({ conversationId: fakeConversation.id, paneId: paneA.id, agentType: 'fake' }),
   });
   await waitForPaneText(paneA.id, 'evcod-warp fake bound to conversation');
   await page.getByRole('button', { name: 'Sync' }).click();
-  await page.getByRole('button', { name: /Fake pane fixture/ }).click();
+  await selectSession(page, 'Fake pane fixture');
   await expect(page.locator('.agent-state')).toContainText(/fake \/ idle|fake \/ running/);
   await expect(page.getByRole('button', { name: 'Add attachment' })).toBeVisible();
   await expect(page.locator('.composer-chip select')).toHaveCount(0);
@@ -223,13 +219,15 @@ try {
     method: 'POST',
     body: JSON.stringify({ conversationId: parserConversation.id, paneId: paneB.id, agentType: 'fake' }),
   });
-  await api(`/api/conversations/${parserConversation.id}/messages`, {
+  const parserUserResult = await api(`/api/conversations/${parserConversation.id}/messages`, {
     method: 'POST',
     body: JSON.stringify({ content: 'parser user', source: 'web' }),
   });
+  const parserTurnId = parserUserResult.messages?.[0]?.turnId;
+  assert(parserTurnId, 'parser first user has a turn id');
   await api(`/api/conversations/${parserConversation.id}/agent/messages`, {
     method: 'POST',
-    body: JSON.stringify({ role: 'assistant', kind: 'reasoning', content: 'inspect file then answer', status: 'completed', source: 'agent' }),
+    body: JSON.stringify({ role: 'assistant', kind: 'reasoning', content: 'inspect file then answer', status: 'completed', source: 'agent', turnId: parserTurnId }),
   });
   await api(`/api/conversations/${parserConversation.id}/agent/messages`, {
     method: 'POST',
@@ -237,6 +235,7 @@ try {
       role: 'assistant',
       kind: 'tool_call',
       content: 'ReadFile',
+      turnId: parserTurnId,
       status: 'running',
       source: 'agent',
       payload: { toolCallId: 'tool-1', toolName: 'ReadFile', input: { path: 'README.md' } },
@@ -248,6 +247,7 @@ try {
       role: 'assistant',
       kind: 'tool_result',
       content: 'done',
+      turnId: parserTurnId,
       status: 'completed',
       source: 'agent',
       payload: { toolCallId: 'tool-1', toolName: 'ReadFile', output: 'file body' },
@@ -255,12 +255,75 @@ try {
   });
   await api(`/api/conversations/${parserConversation.id}/agent/messages`, {
     method: 'POST',
-    body: JSON.stringify({ role: 'assistant', kind: 'usage', content: '', status: 'completed', source: 'agent', payload: { inputTokens: 2, outputTokens: 3 } }),
+    body: JSON.stringify({ role: 'assistant', kind: 'usage', content: '', turnId: parserTurnId, status: 'completed', source: 'agent', payload: { inputTokens: 2, outputTokens: 3 } }),
+  });
+  const parserSecondUserResult = await api(`/api/conversations/${parserConversation.id}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: 'parser user second turn', source: 'web' }),
+  });
+  const parserSecondTurnId = parserSecondUserResult.messages?.[0]?.turnId;
+  assert(parserSecondTurnId, 'parser second user has a turn id');
+  await api(`/api/conversations/${parserConversation.id}/agent/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      role: 'assistant',
+      kind: 'tool_call',
+      content: 'ReadFile',
+      turnId: parserSecondTurnId,
+      status: 'running',
+      source: 'agent',
+      payload: { toolCallId: 'tool-1', toolName: 'ReadFile', input: { path: 'README-second.md' } },
+    }),
+  });
+  await api(`/api/conversations/${parserConversation.id}/agent/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      role: 'assistant',
+      kind: 'tool_result',
+      content: 'done',
+      turnId: parserSecondTurnId,
+      status: 'completed',
+      source: 'agent',
+      payload: { toolCallId: 'tool-1', toolName: 'ReadFile', output: 'second file body' },
+    }),
+  });
+  await api(`/api/conversations/${parserConversation.id}/agent/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      role: 'assistant',
+      kind: 'todo_list',
+      content: '',
+      turnId: parserSecondTurnId,
+      status: 'completed',
+      source: 'agent',
+      payload: {
+        items: [
+          { text: 'Inspect parser state', completed: true },
+          { text: 'Render todo list', completed: false },
+        ],
+      },
+    }),
+  });
+  await api(`/api/conversations/${parserConversation.id}/agent/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      role: 'system',
+      kind: 'compaction',
+      content: 'Context compacted after parser fixture',
+      turnId: parserSecondTurnId,
+      status: 'completed',
+      source: 'agent',
+      payload: { summary: 'Context compacted after parser fixture' },
+    }),
   });
 
   await page.getByRole('button', { name: 'Sync' }).click();
-  await page.getByRole('button', { name: /Parser fixture/ }).click();
+  await selectSession(page, 'Parser fixture');
   await page.getByText('Thought complete').first().waitFor();
+  await expect(page.locator('.stream-badge.tool', { hasText: 'ReadFile' })).toHaveCount(2);
+  await page.locator('.todo-list-card', { hasText: 'Inspect parser state' }).waitFor();
+  await page.locator('.todo-list-card', { hasText: 'Render todo list' }).waitFor();
+  await page.locator('.compaction-log', { hasText: 'Context compacted after parser fixture' }).waitFor();
   await page.locator('.stream-badge.tool', { hasText: 'ReadFile' }).first().click();
   await page.locator('.tool-detail-path', { hasText: 'README.md' }).first().waitFor();
   await page.locator('.tool-detail-section', { hasText: 'Content' }).first().waitFor();

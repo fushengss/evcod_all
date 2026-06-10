@@ -110,6 +110,18 @@ func TestNormalizeTerminalInputForWindowsHost(t *testing.T) {
 	}
 }
 
+func TestShellCommandQuotesForHostShells(t *testing.T) {
+	args := []string{"evcod-warp", "claude", "--api-key", `tok&en "quoted"`, "--model", "gemini 3.5"}
+	windows := shellCommandForOS(args, "windows")
+	if windows != `evcod-warp claude --api-key "tok^&en \"quoted\"" --model "gemini 3.5"` {
+		t.Fatalf("unexpected Windows command: %q", windows)
+	}
+	posix := shellCommandForOS(args, "linux")
+	if posix != `evcod-warp claude --api-key 'tok&en "quoted"' --model 'gemini 3.5'` {
+		t.Fatalf("unexpected POSIX command: %q", posix)
+	}
+}
+
 func TestAgentMessageDeltaAndStatus(t *testing.T) {
 	svc, _ := newTestServices(t)
 	conversation, err := svc.Chat.CreateConversation("", "test")

@@ -1,7 +1,7 @@
 import { isThinkingMessage, parseThinking, parseTool, parseUsage } from '../messageParts';
 import type { ChatMessage } from '../types';
 import { mergeToolDetails, normalizeToolDetail, normalizeToolStatus } from './toolDetail';
-import type { ActivityStreamItem, AssistantStreamItem, EvcodStreamItem, ToolCallStreamItem, TurnFooterStreamItem } from './streamTypes';
+import type { ActivityStreamItem, AssistantStreamItem, EvcodStreamItem, TodoListStreamItem, ToolCallStreamItem, TurnFooterStreamItem } from './streamTypes';
 
 export function chatMessagesToStreamItems(messages: ChatMessage[]): EvcodStreamItem[] {
   const sorted = [...messages].sort(bySeq);
@@ -50,7 +50,8 @@ export function chatMessagesToStreamItems(messages: ChatMessage[]): EvcodStreamI
     if (message.kind === 'tool_call' || message.kind === 'tool_result') {
       const tool = parseTool(message);
       const callId = tool.id;
-      const existingIndex = toolIndex.get(callId);
+      const toolKey = `${message.turnId ?? 'global'}:${callId}`;
+      const existingIndex = toolIndex.get(toolKey);
       const hasResult = message.kind === 'tool_result';
       const hasError = Boolean(tool.error) || message.status === 'failed';
       const detail = normalizeToolDetail({
@@ -63,7 +64,7 @@ export function chatMessagesToStreamItems(messages: ChatMessage[]): EvcodStreamI
       });
       const incoming: ToolCallStreamItem = {
         kind: 'tool_call',
-        id: `tool:${callId}`,
+        id: `tool:${toolKey}`,
         callId,
         name: tool.name,
         timestamp,
@@ -82,7 +83,7 @@ export function chatMessagesToStreamItems(messages: ChatMessage[]): EvcodStreamI
           continue;
         }
       }
-      toolIndex.set(callId, items.length);
+      toolIndex.set(toolKey, items.length);
       items.push(incoming);
       continue;
     }
@@ -111,6 +112,29 @@ export function chatMessagesToStreamItems(messages: ChatMessage[]): EvcodStreamI
         timestamp,
         status: 'completed',
         detail: { type: 'plan', text: message.content },
+        turnId: message.turnId,
+      });
+      continue;
+    }
+
+    if (message.kind === 'todo' || message.kind === 'todo_list') {
+      items.push({
+        kind: 'todo_list',
+        id: message.id,
+        timestamp,
+        items: parseTodoItems(message),
+        turnId: message.turnId,
+      });
+      continue;
+    }
+
+    if (message.kind === 'compaction') {
+      items.push({
+        kind: 'compaction',
+        id: message.id,
+        timestamp,
+        summary: compactionSummary(message),
+        metadata: asRecord(message.payload),
         turnId: message.turnId,
       });
       continue;
@@ -271,6 +295,52 @@ function activityTypeFromMessage(message: ChatMessage): ActivityStreamItem['acti
   if (value === 'success' || value === 'completed') return 'success';
   if (value === 'system') return 'system';
   return 'info';
+}
+
+function parseTodoItems(message: ChatMessage): TodoListStreamItem['items'] {
+  const payload = asRecord(message.payload);
+  const source = firstArray(payload?.items, payload?.todos, asRecord(payload?.todo)?.items, parseJsonArray(message.content));
+  if (source) {
+    const parsed = source
+      .map((item) => {
+        if (typeof item === 'string') return { text: item, completed: false };
+        const record = asRecord(item);
+        if (!record) return undefined;
+        const text = String(record.text ?? record.content ?? record.title ?? '').trim();
+        if (!text) return undefined;
+        const status = String(record.status ?? record.state ?? '').toLowerCase();
+        return { text, completed: record.completed === true || status === 'completed' || status === 'done' || status === 'checked' };
+      })
+      .filter((item): item is { text: string; completed: boolean } => Boolean(item));
+    if (parsed.length > 0) return parsed;
+  }
+  return message.content
+    .split(/\r?\n/)
+    .map((line) => {
+      const match = /^\s*(?:[-*]\s*)?(?:\[(x|X| )\]\s*)?(.*)$/.exec(line);
+      const text = (match?.[2] ?? line).trim();
+      return text ? { text, completed: (match?.[1] ?? '')?.toLowerCase() === 'x' } : undefined;
+    })
+    .filter((item): item is { text: string; completed: boolean } => Boolean(item));
+}
+
+function compactionSummary(message: ChatMessage) {
+  const payload = asRecord(message.payload);
+  return String(payload?.summary ?? payload?.message ?? message.content ?? 'Context compacted').trim() || 'Context compacted';
+}
+
+function firstArray(...values: unknown[]) {
+  return values.find((value): value is unknown[] => Array.isArray(value));
+}
+
+function parseJsonArray(value: string) {
+  if (!value.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function bySeq(a: ChatMessage, b: ChatMessage) {

@@ -1,6 +1,8 @@
 import { buildToolPayload } from './tool-detail.js';
 
 export function normalizeClaudeEvent(event) {
+  const special = normalizeSpecialMessage(event, `claude:event:${event?.uuid ?? event?.id ?? event?.timestamp ?? ''}`);
+  if (special) return [special];
   if (event.type === 'assistant' && event.message?.content) {
     return flattenClaudeContent(event.message.content);
   }
@@ -27,6 +29,16 @@ function flattenClaudeContent(blocks) {
     } else if (block.type === 'thinking') {
       out.push({ kind: 'reasoning', content: block.thinking ?? block.text ?? '', status: 'streaming', payload: block });
     } else if (block.type === 'tool_use') {
+      const todo = isTodoToolName(block.name)
+        ? todoListMessage(block.input ?? block, {
+            key: `claude:todo:${block.id ?? block.name ?? ''}`,
+            payload: { ...block, toolCallId: block.id, toolName: block.name },
+          })
+        : undefined;
+      if (todo) {
+        out.push(todo);
+        continue;
+      }
       out.push({
         kind: 'tool_call',
         content: block.name ?? 'tool',
@@ -96,6 +108,8 @@ function codexContentPartText(part) {
 // user message unless the controller recognizes it as a web-injected prompt.
 export function normalizeClaudeTranscriptLine(line) {
   if (!line || typeof line !== 'object') return [];
+  const special = normalizeSpecialMessage(line, `claude:${line.type ?? 'event'}:${line.uuid ?? line.id ?? line.timestamp ?? ''}`);
+  if (special) return [special];
   const content = line.message?.content;
   if (line.type === 'assistant') {
     if (Array.isArray(content)) return flattenClaudeContent(content).map(finalizeTranscriptStatus);
@@ -141,6 +155,8 @@ export function normalizeCodexTranscriptLine(line) {
   if (!line || typeof line !== 'object') return [];
   const payload = line.payload ?? {};
   const type = payload.type;
+  const special = normalizeSpecialMessage(payload, `codex:${type ?? line.type ?? 'event'}:${payload.id ?? line.timestamp ?? ''}`);
+  if (special) return [special];
   if (line.type === 'response_item') {
     if (type === 'message') {
       const text = extractCodexText(payload.content);
@@ -171,6 +187,13 @@ export function normalizeCodexTranscriptLine(line) {
     }
     if (type === 'function_call' || type === 'custom_tool_call' || type === 'tool_search_call') {
       const input = parseMaybeJson(payload.arguments ?? payload.input ?? {});
+      const todo = isTodoToolName(payload.name)
+        ? todoListMessage(input, {
+            key: `codex:todo:${payload.call_id ?? line.timestamp ?? payload.name ?? ''}`,
+            payload: { ...payload, input },
+          })
+        : undefined;
+      if (todo) return [todo];
       return [
         {
           kind: 'tool_call',
@@ -224,7 +247,7 @@ export function normalizeCodexTranscriptLine(line) {
         }]
       : [];
   }
-  if (line.type === 'event_msg' && (type === 'agent_message' || type === 'agent_message_delta')) {
+  if (line.type === 'event_msg' && isCodexAssistantMessageType(type)) {
     const content = extractCodexText(payload.message ?? payload.text ?? payload.content ?? payload.delta);
     return content
       ? [{
@@ -237,7 +260,7 @@ export function normalizeCodexTranscriptLine(line) {
         }]
       : [];
   }
-  if (line.type === 'event_msg' && (type === 'agent_reasoning' || type === 'agent_reasoning_delta')) {
+  if (line.type === 'event_msg' && isCodexReasoningType(type)) {
     const content = extractCodexText(payload.delta ?? payload.text ?? payload.message ?? payload.reasoning ?? payload.content);
     return content
       ? [{
@@ -278,6 +301,29 @@ function codexUserMessageText(payload) {
 function shouldIgnoreSyntheticCodexUserMessage(content) {
   const normalized = String(content ?? '').trim();
   return normalized.startsWith('# AGENTS.md instructions') || normalized.startsWith('<environment_context>');
+}
+
+function isCodexAssistantMessageType(type) {
+  return [
+    'agent_message',
+    'agent_message_delta',
+    'assistant_message',
+    'assistant_message_delta',
+    'message_output',
+    'output_text',
+    'output_text_delta',
+  ].includes(String(type ?? ''));
+}
+
+function isCodexReasoningType(type) {
+  return [
+    'agent_reasoning',
+    'agent_reasoning_delta',
+    'assistant_reasoning',
+    'assistant_reasoning_delta',
+    'reasoning',
+    'reasoning_delta',
+  ].includes(String(type ?? ''));
 }
 
 // Parse one JSONL record from Qwen Code transcripts
@@ -451,6 +497,119 @@ function geminiUserText(message) {
   return content.map((part) => part.text ?? part.content ?? '').filter(Boolean).join('\n');
 }
 
+function normalizeSpecialMessage(source, key) {
+  const record = asRecord(source);
+  const kind = normalizedKind(record?.kind ?? record?.type ?? record?.event ?? record?.sessionUpdate);
+  if (isTodoKind(kind)) return todoListMessage(source, { key });
+  if (isCompactionKind(kind)) return compactionMessage(source, key);
+  if (isPermissionKind(kind)) return permissionMessage(source, key);
+  return undefined;
+}
+
+function todoListMessage(source, { key, payload } = {}) {
+  const items = extractTodoItems(source);
+  if (items.length === 0) return undefined;
+  const basePayload = asRecord(payload) ?? asRecord(source) ?? {};
+  return {
+    kind: 'todo_list',
+    content: todoContent(items),
+    status: 'completed',
+    payload: { ...basePayload, items },
+    key,
+  };
+}
+
+function compactionMessage(source, key) {
+  const record = asRecord(source);
+  const summary = String(record?.summary ?? record?.message ?? record?.content ?? record?.text ?? 'Context compacted').trim() || 'Context compacted';
+  return {
+    kind: 'compaction',
+    role: 'system',
+    content: summary,
+    status: 'completed',
+    payload: record ?? { summary },
+    key,
+  };
+}
+
+function permissionMessage(source, key) {
+  const record = asRecord(source) ?? {};
+  const title = String(record.title ?? record.name ?? record.permission ?? record.toolName ?? 'Permission requested').trim();
+  const description = String(record.description ?? record.message ?? record.reason ?? record.content ?? '').trim();
+  const action = String(record.action ?? record.command ?? record.tool ?? '').trim();
+  const content = [title, description, action].filter(Boolean).join('\n');
+  return {
+    kind: 'permission',
+    role: 'system',
+    content: content || 'Permission requested',
+    status: 'streaming',
+    payload: { ...record, timelineType: 'permission_request' },
+    key,
+  };
+}
+
+function extractTodoItems(source) {
+  const record = asRecord(source);
+  const todo = asRecord(record?.todo);
+  const input = asRecord(record?.input);
+  const candidates = [record?.items, record?.todos, todo?.items, todo?.todos, input?.items, input?.todos];
+  const sourceItems = candidates.find(Array.isArray);
+  if (!sourceItems) return [];
+  return sourceItems
+    .map((item) => {
+      if (typeof item === 'string') return { text: item, completed: false };
+      const itemRecord = asRecord(item);
+      if (!itemRecord) return undefined;
+      const text = String(itemRecord.text ?? itemRecord.content ?? itemRecord.title ?? itemRecord.activeForm ?? '').trim();
+      if (!text) return undefined;
+      const status = String(itemRecord.status ?? itemRecord.state ?? '').toLowerCase();
+      return {
+        text,
+        completed: itemRecord.completed === true || status === 'completed' || status === 'done' || status === 'checked',
+        ...(status ? { status } : {}),
+      };
+    })
+    .filter(Boolean);
+}
+
+function todoContent(items) {
+  return items.map((item) => `${item.completed ? '[x]' : '[ ]'} ${item.text}`).join('\n');
+}
+
+function asRecord(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+}
+
+function normalizedKind(value) {
+  return String(value ?? '').trim().replace(/[.\s-]+/g, '_').toLowerCase();
+}
+
+function isTodoKind(kind) {
+  return ['todo', 'todos', 'todo_list', 'task_list'].includes(normalizedKind(kind));
+}
+
+function isTodoToolName(name) {
+  return ['todowrite', 'todo_write', 'todo', 'todo_list', 'task_list'].includes(normalizedKind(name));
+}
+
+function isCompactionKind(kind) {
+  return ['compaction', 'compact', 'context_compaction', 'context_compacted', 'session_compacted'].includes(normalizedKind(kind));
+}
+
+function isPermissionKind(kind) {
+  return [
+    'permission',
+    'permissions',
+    'permission_request',
+    'permission_requested',
+    'approval',
+    'approval_request',
+    'approval_requested',
+    'tool_permission',
+    'tool_permission_request',
+  ].includes(normalizedKind(kind));
+}
+
 // Transcript lines are already final, so streamed text/reasoning is complete.
 function finalizeTranscriptStatus(message) {
   if (message.kind === 'text' || message.kind === 'reasoning') return { ...message, status: 'completed' };
@@ -462,6 +621,8 @@ export function normalizeAcpNotification(frame) {
   const update = params.update ?? params;
   const kind = update.kind ?? update.type ?? update.sessionUpdate ?? frame.method;
   const text = update.text ?? update.content?.text ?? update.content;
+  const special = normalizeSpecialMessage(update, `acp:${kind ?? frame.method ?? ''}:${update.id ?? update.messageId ?? ''}`);
+  if (special) return [special];
   if (kind === 'user_message_chunk') {
     return [];
   }
@@ -520,6 +681,8 @@ export function normalizeAcpNotification(frame) {
 export function normalizeCodexEvent(event) {
   const type = event.type ?? event.event ?? event.msg?.type;
   const payload = event.msg ?? event;
+  const special = normalizeSpecialMessage(payload, `codex:event:${type ?? ''}:${payload.id ?? payload.call_id ?? ''}`);
+  if (special) return [special];
   if (type === 'agent_message' || type === 'message' || payload.text) {
     return [{ kind: 'text', content: String(payload.text ?? payload.message ?? ''), status: 'streaming', payload }];
   }

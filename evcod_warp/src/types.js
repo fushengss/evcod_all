@@ -1,6 +1,6 @@
 /**
  * @typedef {'fake' | 'claude' | 'opencode' | 'codex' | string} AgentType
- * @typedef {'text' | 'reasoning' | 'tool_call' | 'tool_result' | 'usage' | 'plan' | 'error'} AgentMessageKind
+ * @typedef {'text' | 'reasoning' | 'tool_call' | 'tool_result' | 'usage' | 'plan' | 'todo_list' | 'compaction' | 'error'} AgentMessageKind
  *
  * @typedef {object} AgentMessage
  * @property {AgentMessageKind} kind

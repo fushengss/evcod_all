@@ -3,6 +3,7 @@ package services
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -23,10 +24,11 @@ import (
 )
 
 const (
-	hostHistoryRetention = 7 * 24 * time.Hour
-	hostCollectInterval  = 30 * time.Second
-	hostPersistInterval  = time.Minute
-	hostPerformanceTTL   = 3 * time.Second
+	hostHistoryRetention  = 7 * 24 * time.Hour
+	hostCollectInterval   = 30 * time.Second
+	hostPersistInterval   = time.Minute
+	hostPerformanceTTL    = 3 * time.Second
+	powerShellUTF8Prelude = `[Console]::InputEncoding=[System.Text.Encoding]::UTF8; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; `
 )
 
 type HostService struct {
@@ -511,8 +513,12 @@ func hostDiskUsage() []domain.HostDiskPartition {
 }
 
 func windowsDiskUsage() ([]domain.HostDiskPartition, bool) {
-	script := `Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID,VolumeName,FileSystem,Size,FreeSpace | ConvertTo-Json -Compress`
+	script := `$json=Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID,VolumeName,FileSystem,Size,FreeSpace | ConvertTo-Json -Compress; [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$json))`
 	out, err := runPowerShell(2500*time.Millisecond, script)
+	if err != nil {
+		return nil, false
+	}
+	payload, err := base64.StdEncoding.DecodeString(strings.TrimSpace(out))
 	if err != nil {
 		return nil, false
 	}
@@ -523,7 +529,7 @@ func windowsDiskUsage() ([]domain.HostDiskPartition, bool) {
 		Size       int64  `json:"Size"`
 		FreeSpace  int64  `json:"FreeSpace"`
 	}
-	if err := decodeJSONList([]byte(out), &rows); err != nil {
+	if err := decodeJSONList(payload, &rows); err != nil {
 		return nil, false
 	}
 	partitions := make([]domain.HostDiskPartition, 0, len(rows))
@@ -1100,6 +1106,7 @@ func hostRound(value float64) float64 {
 }
 
 func runPowerShell(timeout time.Duration, script string) (string, error) {
+	script = powerShellUTF8Prelude + script
 	if out, err := runHostCommand(timeout, "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script); err == nil {
 		return out, nil
 	}

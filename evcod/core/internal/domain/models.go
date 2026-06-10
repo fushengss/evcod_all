@@ -99,6 +99,16 @@ type AgentCatalogEntry struct {
 	Sources      []string     `json:"sources,omitempty"`
 }
 
+type AgentHistoryItem struct {
+	ID           string `json:"id"`
+	AgentType    string `json:"agentType"`
+	Path         string `json:"path"`
+	Title        string `json:"title"`
+	UpdatedAt    string `json:"updatedAt"`
+	MessageCount int    `json:"messageCount,omitempty"`
+	ProjectPath  string `json:"projectPath,omitempty"`
+}
+
 type FileEntry struct {
 	Name       string  `json:"name"`
 	Path       string  `json:"path"`

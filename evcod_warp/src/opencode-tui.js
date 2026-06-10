@@ -40,6 +40,7 @@ export class OpencodeTuiController {
     this.locked = false;
     this.stopped = false;
     this.scheduledTurns = new Set();
+    this.turnQueue = Promise.resolve();
   }
 
   async start() {
@@ -90,17 +91,14 @@ export class OpencodeTuiController {
   // the live handler won't re-run a turn we pick up here.
   async catchUpPending() {
     const messages = await this.core.listMessages(this.conversationId).catch(() => []);
-    let pending;
+    let pending = [];
     for (const message of messages) {
-      if (message.role === 'user') pending = message;
-      else if (message.role === 'assistant') pending = undefined;
+      if (message.role === 'user') pending.push(message);
+      else if (message.role === 'assistant') pending = [];
     }
-    if (pending) {
-      const turnId = String(pending.turnId ?? pending.id ?? '');
-      if (turnId && !this.scheduledTurns.has(turnId)) {
-        this.scheduledTurns.add(turnId);
-        await this.promptFromChat(agentPromptFromMessage(pending), turnId, pending.source ?? 'web');
-      }
+    for (const message of pending) {
+      const turnId = String(message.turnId ?? message.id ?? '');
+      if (turnId) void this.enqueuePrompt(agentPromptFromMessage(message), turnId, message.source ?? 'web');
     }
   }
 
@@ -112,14 +110,19 @@ export class OpencodeTuiController {
       const source = String(event.payload.source ?? message?.source ?? 'web');
       if (message?.source === 'agent' || source === 'agent' || source === 'terminal') return;
       const turnId = String(event.payload.turnId ?? message?.turnId ?? '');
-      if (this.scheduledTurns.has(turnId)) return;
-      this.scheduledTurns.add(turnId);
-      await this.promptFromChat(agentPromptFromMessage(message, event.payload), turnId, source);
+      await this.enqueuePrompt(agentPromptFromMessage(message, event.payload), turnId, source);
     } else if (event.event === 'agent.cancel.requested') {
       if (this.currentTurnId) this.cancelledTurns.add(this.currentTurnId);
       if (this.sessionId) await this.server.abort(this.sessionId);
       await this.#completeActiveTurn('canceled').catch(() => undefined);
     }
+  }
+
+  async enqueuePrompt(prompt, turnId, source) {
+    if (!turnId || this.scheduledTurns.has(turnId)) return this.turnQueue;
+    this.scheduledTurns.add(turnId);
+    this.turnQueue = this.turnQueue.catch(() => undefined).then(() => this.promptFromChat(prompt, turnId, source));
+    return this.turnQueue;
   }
 
   // A prompt typed in the web chat (or sent from the terminal) goes to the SAME

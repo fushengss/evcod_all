@@ -45,6 +45,19 @@ test('passes selected model to native agent command args', async () => {
   assert.deepEqual(codex.args, ['--model', 'gpt-5-codex']);
 });
 
+test('maps native Claude permission mode to startup args and confirmation', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = resolve('evcod_warp');
+
+  const fullAccess = getAgentConfig('claude', projectPath, { homeDir, permissionMode: 'full-access' });
+  assert(fullAccess.args.includes('--dangerously-skip-permissions'));
+  assert.equal(fullAccess.startupConfirmInput, '2\r');
+
+  const askFirst = getAgentConfig('claude', projectPath, { homeDir, permissionMode: 'ask-first' });
+  assert(!askFirst.args.includes('--dangerously-skip-permissions'));
+  assert.equal(askFirst.startupConfirmInput, undefined);
+});
+
 test('discovers a new transcript, mirrors messages, and completes pending turn', async () => {
   const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
   const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
@@ -100,6 +113,7 @@ test('discovers a new transcript, mirrors messages, and completes pending turn',
     agentType: 'claude',
     projectPath,
     homeDir,
+    env: { EVCOD_CLAUDE_AUTO_ACCEPT_BYPASS_WARNING: '0' },
     spawnImpl() {
       const proc = new FakeProcess();
       setTimeout(() => {
@@ -150,6 +164,170 @@ test('discovers a new transcript, mirrors messages, and completes pending turn',
   await new Promise((resolveWait) => setTimeout(resolveWait, 0));
   assert(calls.some((call) => call[0] === 'inputPane' && call[1] === 'pane-1' && call[2] === 'hidden second\r'));
 
+  await controller.stop();
+});
+
+test('non-blocking native startup subscribes before transcript discovery and mirrors later', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
+  const transcriptDir = join(homeDir, '.claude', 'projects', encodeProjectPath(projectPath));
+  const transcriptPath = join(transcriptDir, 'late-session.jsonl');
+  const calls = [];
+
+  class FakeProcess extends EventEmitter {
+    killed = false;
+    kill() {
+      this.killed = true;
+    }
+  }
+
+  const core = {
+    async bindSession(input) {
+      calls.push(['bindSession', input]);
+      return { id: 'session-1', ...input };
+    },
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `message-${calls.length}`, ...message };
+    },
+    async completeTurn(conversationId, turnId, status) {
+      calls.push(['completeTurn', conversationId, turnId, status]);
+    },
+    close() {},
+  };
+
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'claude',
+    projectPath,
+    homeDir,
+    env: { EVCOD_NATIVE_INPUT_READY_DELAY_MS: '0' },
+    spawnImpl() {
+      return new FakeProcess();
+    },
+  });
+
+  const startedAt = Date.now();
+  const started = await controller.start({ waitForTranscript: false });
+  assert.equal(started.transcriptPath, undefined);
+  assert(Date.now() - startedAt < 500);
+  assert.equal(controller.transcriptPath, undefined);
+
+  await writeFile(
+    transcriptPath,
+    [JSON.stringify({ type: 'assistant', uuid: 'assistant-late', message: { content: [{ type: 'text', text: 'late transcript answer' }] } }), ''].join('\n'),
+    'utf8',
+  );
+  await controller.syncOnce();
+  assert.equal(controller.transcriptPath, transcriptPath);
+  await controller.syncOnce();
+
+  assert(calls.some((call) => call[0] === 'createAgentMessage' && call[2].content === 'late transcript answer'));
+  await controller.stop();
+});
+
+test('native startup failures are mirrored into chat and mark the session errored', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
+  const calls = [];
+
+  class FakeProcess extends EventEmitter {
+    killed = false;
+    kill() {
+      this.killed = true;
+    }
+  }
+
+  const core = {
+    async bindSession(input) {
+      calls.push(['bindSession', input]);
+      return { id: 'session-1', ...input };
+    },
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `message-${calls.length}`, ...message };
+    },
+    async updateSession(sessionId, patch) {
+      calls.push(['updateSession', sessionId, patch]);
+      return { id: sessionId, ...patch };
+    },
+    close() {},
+  };
+
+  const proc = new FakeProcess();
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'claude',
+    projectPath,
+    homeDir,
+    spawnImpl() {
+      return proc;
+    },
+  });
+
+  await controller.start({ waitForTranscript: false });
+  proc.emit('error', new Error('binary not found'));
+  await new Promise((resolveWait) => setTimeout(resolveWait, 0));
+
+  assert(calls.some((call) => call[0] === 'createAgentMessage' && call[2].kind === 'error' && call[2].content.includes('binary not found')));
+  assert.deepEqual(calls.find((call) => call[0] === 'updateSession'), ['updateSession', 'session-1', { status: 'error' }]);
+  await controller.stop();
+});
+
+test('native non-zero early exit is mirrored into chat once', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
+  const calls = [];
+
+  class FakeProcess extends EventEmitter {
+    killed = false;
+    kill() {
+      this.killed = true;
+    }
+  }
+
+  const core = {
+    async bindSession(input) {
+      calls.push(['bindSession', input]);
+      return { id: 'session-1', ...input };
+    },
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `message-${calls.length}`, ...message };
+    },
+    async updateSession(sessionId, patch) {
+      calls.push(['updateSession', sessionId, patch]);
+      return { id: sessionId, ...patch };
+    },
+    close() {},
+  };
+
+  const proc = new FakeProcess();
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'codex',
+    projectPath,
+    homeDir,
+    spawnImpl() {
+      return proc;
+    },
+  });
+
+  await controller.start({ waitForTranscript: false });
+  proc.emit('exit', 1);
+  proc.emit('error', new Error('duplicate event'));
+  await new Promise((resolveWait) => setTimeout(resolveWait, 0));
+
+  const errors = calls.filter((call) => call[0] === 'createAgentMessage' && call[2].kind === 'error');
+  assert.equal(errors.length, 1);
+  assert(errors[0][2].content.includes('codex exited during startup'));
+  assert.deepEqual(calls.find((call) => call[0] === 'updateSession'), ['updateSession', 'session-1', { status: 'error' }]);
   await controller.stop();
 });
 
@@ -462,6 +640,224 @@ test('queues all pending web prompts that arrive before native agent is ready', 
   assert(calls.some((call) => call[0] === 'createAgentMessage' && call[2].content === 'second done' && call[2].turnId === 'turn-2'));
   assert(calls.some((call) => call[0] === 'completeTurn' && call[2] === 'turn-1' && call[3] === 'completed'));
   assert(calls.some((call) => call[0] === 'completeTurn' && call[2] === 'turn-2' && call[3] === 'completed'));
+
+  await controller.stop();
+});
+
+test('implicitly completes native web turns when transcripts omit a finalizer', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
+  const transcriptPath = join(projectPath, 'claude-no-finalizer.jsonl');
+  const calls = [];
+
+  const core = {
+    async listMessages() {
+      return [
+        { id: 'user-1', role: 'user', turnId: 'turn-1', content: 'first pending', source: 'web' },
+        { id: 'user-2', role: 'user', turnId: 'turn-2', content: 'second pending', source: 'web' },
+      ];
+    },
+    async acquireLock(sessionId, owner, turnId) {
+      calls.push(['acquireLock', sessionId, owner, turnId]);
+      return { id: sessionId, lockOwner: owner, lockTurnId: turnId };
+    },
+    async releaseLock(sessionId, owner, status) {
+      calls.push(['releaseLock', sessionId, owner, status]);
+      return { id: sessionId, status };
+    },
+    async completeTurn(conversationId, turnId, status) {
+      calls.push(['completeTurn', conversationId, turnId, status]);
+    },
+    async inputPane(paneId, data) {
+      calls.push(['inputPane', paneId, data]);
+    },
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `message-${calls.length}`, ...message };
+    },
+    close() {},
+  };
+
+  const env = { EVCOD_NATIVE_INPUT_READY_DELAY_MS: '0', EVCOD_NATIVE_IMPLICIT_TURN_COMPLETE_MS: '0' };
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'claude',
+    projectPath,
+    homeDir,
+    env,
+    spawnImpl() {
+      throw new Error('spawn should not run in this test');
+    },
+  });
+  controller.agentConfig = getAgentConfig('claude', projectPath, { homeDir, env });
+  controller.parseTranscriptLine = controller.agentConfig.parseTranscriptLine;
+  controller.transcriptPath = transcriptPath;
+  controller.session = { id: 'session-1' };
+  controller.inputReadyAt = 0;
+  await writeFile(transcriptPath, '', 'utf8');
+
+  await controller.catchUpPending();
+  assert.deepEqual(calls.filter((call) => call[0] === 'inputPane').map((call) => call[2]), ['first pending\r']);
+
+  await writeFile(
+    transcriptPath,
+    [
+      JSON.stringify({ type: 'user', uuid: 'user-1', message: { role: 'user', content: 'first pending' } }),
+      JSON.stringify({ type: 'assistant', uuid: 'assistant-1', message: { content: [{ type: 'text', text: 'first done' }] } }),
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  await controller.syncOnce();
+  await new Promise((resolveWait) => setTimeout(resolveWait, 5));
+
+  assert(calls.some((call) => call[0] === 'completeTurn' && call[2] === 'turn-1' && call[3] === 'completed'));
+  assert.deepEqual(calls.filter((call) => call[0] === 'inputPane').map((call) => call[2]), ['first pending\r', 'second pending\r']);
+
+  await controller.stop();
+});
+
+test('mirrors repeated transcript messages when records lack stable ids', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
+  const transcriptPath = join(projectPath, 'no-stable-ids.jsonl');
+  const calls = [];
+  let userIndex = 0;
+
+  const core = {
+    async sendUserMessage(conversationId, content, source) {
+      calls.push(['sendUserMessage', conversationId, content, source]);
+      userIndex += 1;
+      return { messages: [{ id: `user-${userIndex}`, role: 'user', turnId: `turn-${userIndex}`, content, source }] };
+    },
+    async acquireLock(sessionId, owner, turnId) {
+      calls.push(['acquireLock', sessionId, owner, turnId]);
+      return { id: sessionId, lockOwner: owner, lockTurnId: turnId };
+    },
+    async releaseLock(sessionId, owner, status) {
+      calls.push(['releaseLock', sessionId, owner, status]);
+      return { id: sessionId, status };
+    },
+    async completeTurn(conversationId, turnId, status) {
+      calls.push(['completeTurn', conversationId, turnId, status]);
+    },
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `message-${calls.length}`, ...message };
+    },
+    close() {},
+  };
+
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'claude',
+    projectPath,
+    homeDir,
+    spawnImpl() {
+      throw new Error('spawn should not run in this test');
+    },
+  });
+  controller.agentConfig = getAgentConfig('claude', projectPath, { homeDir });
+  controller.parseTranscriptLine = (line) => {
+    if (line.kind === 'user') return [{ role: 'user', kind: 'text', content: line.content, status: 'completed', payload: line }];
+    if (line.kind === 'assistant') return [{ role: 'assistant', kind: 'text', content: line.content, status: 'completed', payload: line, finalizesTurn: true }];
+    return [];
+  };
+  controller.transcriptPath = transcriptPath;
+  controller.session = { id: 'session-1' };
+
+  await writeFile(
+    transcriptPath,
+    [
+      JSON.stringify({ kind: 'user', content: 'same prompt' }),
+      JSON.stringify({ kind: 'assistant', content: 'same answer' }),
+      JSON.stringify({ kind: 'user', content: 'same prompt' }),
+      JSON.stringify({ kind: 'assistant', content: 'same answer' }),
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  await controller.syncOnce();
+
+  const mirroredAnswers = calls.filter((call) => call[0] === 'createAgentMessage' && call[2].content === 'same answer');
+  assert.equal(mirroredAnswers.length, 2);
+  assert.deepEqual(mirroredAnswers.map((call) => call[2].turnId), ['turn-1', 'turn-2']);
+  assert.equal(calls.filter((call) => call[0] === 'sendUserMessage' && call[2] === 'same prompt').length, 2);
+
+  await controller.stop();
+});
+
+test('starts a new terminal-origin turn without inheriting the previous active turn', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
+  const transcriptPath = join(projectPath, 'codex-terminal-boundary.jsonl');
+  const calls = [];
+
+  const core = {
+    async sendUserMessage(conversationId, content, source) {
+      calls.push(['sendUserMessage', conversationId, content, source]);
+      const turnId = content === 'second terminal prompt' ? 'turn-second' : 'turn-first';
+      return { messages: [{ id: `user-${turnId}`, role: 'user', turnId, content, source }] };
+    },
+    async acquireLock(sessionId, owner, turnId) {
+      calls.push(['acquireLock', sessionId, owner, turnId]);
+      return { id: sessionId, lockOwner: owner, lockTurnId: turnId };
+    },
+    async releaseLock(sessionId, owner, status) {
+      calls.push(['releaseLock', sessionId, owner, status]);
+      return { id: sessionId, status };
+    },
+    async completeTurn(conversationId, turnId, status) {
+      calls.push(['completeTurn', conversationId, turnId, status]);
+    },
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `message-${calls.length}`, ...message };
+    },
+    close() {},
+  };
+
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'codex',
+    projectPath,
+    homeDir,
+    env: { EVCOD_NATIVE_IMPLICIT_TURN_COMPLETE_MS: '-1' },
+    spawnImpl() {
+      throw new Error('spawn should not run in this test');
+    },
+  });
+  controller.agentConfig = getAgentConfig('codex', projectPath, { homeDir });
+  controller.parseTranscriptLine = controller.agentConfig.parseTranscriptLine;
+  controller.transcriptPath = transcriptPath;
+  controller.session = { id: 'session-1' };
+
+  await writeFile(
+    transcriptPath,
+    [
+      JSON.stringify({ type: 'response_item', timestamp: 'u1', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first terminal prompt' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: 'a1', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'first answer' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: 'u2', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'second terminal prompt' }] } }),
+      JSON.stringify({ type: 'response_item', timestamp: 'a2', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'second answer' }] } }),
+      JSON.stringify({ type: 'event_msg', timestamp: 'done2', payload: { type: 'task_complete', turn_id: 'codex-done' } }),
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
+  await controller.syncOnce();
+
+  assert(calls.some((call) => call[0] === 'completeTurn' && call[2] === 'turn-first' && call[3] === 'completed'));
+  assert(calls.some((call) => call[0] === 'completeTurn' && call[2] === 'turn-second' && call[3] === 'completed'));
+  const assistantMessages = calls.filter((call) => call[0] === 'createAgentMessage').map((call) => call[2]);
+  assert.equal(assistantMessages.find((message) => message.content === 'first answer')?.turnId, 'turn-first');
+  assert.equal(assistantMessages.find((message) => message.content === 'second answer')?.turnId, 'turn-second');
 
   await controller.stop();
 });

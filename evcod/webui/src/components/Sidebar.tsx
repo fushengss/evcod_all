@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import {
   Bot,
+  ChevronDown,
+  ChevronRight,
   Folder,
   GitBranch,
   KeyRound,
@@ -20,6 +22,8 @@ import { cx, formatDateTime } from '../lib';
 import { confirmDialog, toast, toastError } from '../feedback';
 import type { Conversation, Project, Worktree } from '../types';
 import { DirectoryPicker } from './DirectoryPicker';
+
+type SideSection = 'hostConnection' | 'addProject' | 'sessions';
 
 export function Sidebar(props: {
   railExpanded: boolean;
@@ -52,6 +56,11 @@ export function Sidebar(props: {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [testing, setTesting] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [collapsedSections, setCollapsedSections] = useState<Record<SideSection, boolean>>({
+    hostConnection: true,
+    addProject: true,
+    sessions: true,
+  });
 
   useEffect(() => {
     setAlias(activeCore?.alias ?? '');
@@ -110,6 +119,14 @@ export function Sidebar(props: {
     });
     if (!ok) return;
     props.onDeleteProject(project.id);
+  }
+
+  function toggleSection(section: SideSection) {
+    setCollapsedSections((current) => ({ ...current, [section]: !current[section] }));
+  }
+
+  function sectionOpen(section: SideSection) {
+    return !collapsedSections[section];
   }
 
   return (
@@ -201,75 +218,114 @@ export function Sidebar(props: {
       {props.railExpanded ? (
         <div className="rail-details">
           <section className="side-section">
-            <div className="side-heading">
-              <Server size={14} /> Host connection
+            <div className="side-heading collapsible-heading">
+              <button
+                className="side-heading-toggle"
+                onClick={() => toggleSection('hostConnection')}
+                aria-expanded={sectionOpen('hostConnection')}
+              >
+                {sectionOpen('hostConnection') ? (
+                  <ChevronDown className="collapse-caret" size={13} />
+                ) : (
+                  <ChevronRight className="collapse-caret" size={13} />
+                )}
+                <Server size={14} /> Host connection
+              </button>
             </div>
-            <div className="form-grid">
-              <input value={alias} onChange={(event) => setAlias(event.target.value)} placeholder="Alias" />
-              <input value={endpoint} onChange={(event) => setEndpoint(event.target.value)} placeholder="http://127.0.0.1:10065" />
-              <input value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="API key" type="password" />
-              <div className="button-row four">
-                <button onClick={testConnection} disabled={testing} title="Test connection">
-                  <Plug size={14} /> {testing ? 'Testing' : 'Test'}
-                </button>
-                <button onClick={() => activeCore && updateConnection(activeCore.id, { alias, endpoint, apiKey })} title="Save to active core">
-                  <KeyRound size={14} /> Save
-                </button>
-                <button onClick={() => addConnection({ alias: alias || 'Core', endpoint, apiKey })} title="Add as new core">
-                  <Plus size={14} /> Add
-                </button>
-                {activeCore && connections.length > 1 ? (
-                  <button className="danger" onClick={() => removeConnection(activeCore.id)} title="Remove core">
-                    <Trash2 size={14} />
+            {sectionOpen('hostConnection') ? (
+              <div className="form-grid">
+                <input value={alias} onChange={(event) => setAlias(event.target.value)} placeholder="Alias" />
+                <input value={endpoint} onChange={(event) => setEndpoint(event.target.value)} placeholder="http://127.0.0.1:10065" />
+                <input value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="API key" type="password" />
+                <div className="button-row four">
+                  <button onClick={testConnection} disabled={testing} title="Test connection">
+                    <Plug size={14} /> {testing ? 'Testing' : 'Test'}
                   </button>
-                ) : null}
+                  <button onClick={() => activeCore && updateConnection(activeCore.id, { alias, endpoint, apiKey })} title="Save to active core">
+                    <KeyRound size={14} /> Save
+                  </button>
+                  <button onClick={() => addConnection({ alias: alias || 'Core', endpoint, apiKey })} title="Add as new core">
+                    <Plus size={14} /> Add
+                  </button>
+                  {activeCore && connections.length > 1 ? (
+                    <button className="danger" onClick={() => removeConnection(activeCore.id)} title="Remove core">
+                      <Trash2 size={14} />
+                    </button>
+                  ) : null}
+                </div>
               </div>
-            </div>
+            ) : null}
           </section>
 
           <section className="side-section">
-            <div className="side-heading">
-              <Folder size={14} /> Add project
-            </div>
-            <div className="form-grid">
-              <input value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="Project name" />
-              <div className="path-picker-row">
-                <input value={projectPath} onChange={(event) => setProjectPath(event.target.value)} placeholder="C:\\path\\to\\workspace" />
-                <button onClick={() => setPickerOpen(true)}>
-                  <Folder size={14} /> Browse
-                </button>
-              </div>
-              <button className="primary-action" onClick={addProjectClick} disabled={busy}>
-                <Plus size={14} /> Add project
+            <div className="side-heading collapsible-heading">
+              <button
+                className="side-heading-toggle"
+                onClick={() => toggleSection('addProject')}
+                aria-expanded={sectionOpen('addProject')}
+              >
+                {sectionOpen('addProject') ? (
+                  <ChevronDown className="collapse-caret" size={13} />
+                ) : (
+                  <ChevronRight className="collapse-caret" size={13} />
+                )}
+                <Folder size={14} /> Add project
               </button>
             </div>
+            {sectionOpen('addProject') ? (
+              <div className="form-grid">
+                <input value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="Project name" />
+                <div className="path-picker-row">
+                  <input value={projectPath} onChange={(event) => setProjectPath(event.target.value)} placeholder="C:\\path\\to\\workspace" />
+                  <button onClick={() => setPickerOpen(true)}>
+                    <Folder size={14} /> Browse
+                  </button>
+                </div>
+                <button className="primary-action" onClick={addProjectClick} disabled={busy}>
+                  <Plus size={14} /> Add project
+                </button>
+              </div>
+            ) : null}
           </section>
 
           {props.showChatControls ? (
-          <section className="side-section">
-            <div className="side-heading">
-              <MessageSquare size={14} /> Sessions
-              <button className="heading-action" onClick={props.onNewChat} title="New conversation">
-                <Plus size={13} />
-              </button>
-            </div>
-            <div className="stack">
-              {props.conversations.length === 0 ? <p className="muted tiny">No conversations yet.</p> : null}
-              {[...props.conversations]
-                .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))
-                .slice(0, 10)
-                .map((conversation) => (
+            <section className="side-section">
+              <div className="side-heading collapsible-heading">
                 <button
-                  className={cx('list-row', conversation.id === props.activeConversationId && 'active')}
-                  key={conversation.id}
-                  onClick={() => props.onConversation(conversation.id)}
+                  className="side-heading-toggle"
+                  onClick={() => toggleSection('sessions')}
+                  aria-expanded={sectionOpen('sessions')}
                 >
-                  <span>{conversation.title}</span>
-                  <small>{formatDateTime(conversation.updatedAt)}</small>
+                  {sectionOpen('sessions') ? (
+                    <ChevronDown className="collapse-caret" size={13} />
+                  ) : (
+                    <ChevronRight className="collapse-caret" size={13} />
+                  )}
+                  <MessageSquare size={14} /> Sessions
                 </button>
-              ))}
-            </div>
-          </section>
+                <button className="heading-action" onClick={props.onNewChat} title="New conversation">
+                  <Plus size={13} />
+                </button>
+              </div>
+              {sectionOpen('sessions') ? (
+                <div className="stack">
+                  {props.conversations.length === 0 ? <p className="muted tiny">No conversations yet.</p> : null}
+                  {[...props.conversations]
+                    .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))
+                    .slice(0, 10)
+                    .map((conversation) => (
+                      <button
+                        className={cx('list-row', conversation.id === props.activeConversationId && 'active')}
+                        key={conversation.id}
+                        onClick={() => props.onConversation(conversation.id)}
+                      >
+                        <span>{conversation.title}</span>
+                        <small>{formatDateTime(conversation.updatedAt)}</small>
+                      </button>
+                    ))}
+                </div>
+              ) : null}
+            </section>
           ) : null}
         </div>
       ) : null}

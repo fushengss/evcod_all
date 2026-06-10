@@ -122,6 +122,16 @@ export type AgentCatalog = {
   agents: AgentCatalogEntry[];
 };
 
+export type AgentHistoryItem = {
+  id: string;
+  agentType: string;
+  path: string;
+  title: string;
+  updatedAt: string;
+  messageCount?: number;
+  projectPath?: string;
+};
+
 export type FileEntry = {
   name: string;
   path: string;

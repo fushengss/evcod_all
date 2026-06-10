@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Cpu,
   ListChecks,
+  MessageSquare,
   Sparkles,
   Terminal,
   User,
@@ -18,7 +19,7 @@ import { toast, toastError } from '../feedback';
 import { Markdown } from '../markdown';
 import { chatMessagesToStreamItems } from '../chat/chatStreamAdapter';
 import { compactJson, isThinkingMessage, parseThinking, parseTool, parseUsage } from '../messageParts';
-import type { AgentCatalogEntry, AgentSession, ChatMessage, RpcEvent } from '../types';
+import type { AgentCatalogEntry, AgentHistoryItem, AgentSession, ChatMessage, Conversation, RpcEvent } from '../types';
 import { ChatStreamView } from './chat/ChatStreamView';
 import {
   ComposerInput,
@@ -56,6 +57,7 @@ export function ConversationView(props: {
   projectId?: string;
   conversationId?: string;
   activePaneId?: string;
+  conversations?: Conversation[];
   events: RpcEvent[];
   onConversation: (id?: string) => void;
   onPane: (id?: string) => void;
@@ -80,11 +82,16 @@ export function ConversationView(props: {
   const [fastMode, setFastMode] = useState(false);
   const [planMode, setPlanMode] = useState(false);
   const [draft, setDraft] = useState('');
+  const [importConversationId, setImportConversationId] = useState('');
+  const [agentHistory, setAgentHistory] = useState<AgentHistoryItem[]>([]);
+  const [importHistoryId, setImportHistoryId] = useState('');
+  const [importingHistory, setImportingHistory] = useState(false);
   const [sending, setSending] = useState(false);
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const processedEventSeqRef = useRef(0);
 
   useEffect(() => {
     if (!props.api) {
@@ -130,6 +137,25 @@ export function ConversationView(props: {
   }, [activeCore?.defaultAgentType, frontendSettings.defaultAgentType, props.api, props.conversationId]);
 
   useEffect(() => {
+    if (!props.api || props.conversationId) {
+      setAgentHistory([]);
+      return undefined;
+    }
+    let active = true;
+    props.api
+      .agentHistory(props.projectId)
+      .then((result) => {
+        if (active) setAgentHistory(result.items ?? []);
+      })
+      .catch(() => {
+        if (active) setAgentHistory([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [props.api, props.conversationId, props.projectId]);
+
+  useEffect(() => {
     if (!session) {
       const nextAgent = activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType;
       setAgentType(nextAgent);
@@ -142,7 +168,14 @@ export function ConversationView(props: {
   }, [agentCatalog, agentType, model]);
 
   useEffect(() => {
-    for (const event of props.events.slice(-80)) {
+    const nextEvents = props.events.filter((event) => {
+      const seq = event.seq ?? 0;
+      return seq > processedEventSeqRef.current;
+    });
+    if (nextEvents.length > 0) {
+      processedEventSeqRef.current = Math.max(processedEventSeqRef.current, ...nextEvents.map((event) => event.seq ?? 0));
+    }
+    for (const event of nextEvents) {
       if (event.payload.conversationId !== props.conversationId) continue;
       if (event.event === 'message.stream') {
         const message = event.payload.message as ChatMessage | undefined;
@@ -266,11 +299,16 @@ export function ConversationView(props: {
       props.onPaneMode?.(paneId, 'conversation');
       props.onConversation(conversationId);
       await emitActivity(conversationId, `Binding ${titleCase(agentType)} to Chat`, 'info');
-      const next = await props.api.bindAgentSession({ conversationId, paneId, agentType });
+      const launched = await props.api.launchAgent({
+        conversationId,
+        paneId,
+        agentType,
+        model: model.trim() ? model : undefined,
+        permissionMode,
+      });
+      const next = launched.session;
       setSession(next);
-      const command = props.api.agentCommand(agentType, conversationId, paneId, model.trim() ? model : undefined);
       await emitActivity(conversationId, `Launching ${titleCase(agentType)} in the native terminal`, 'info');
-      await props.api.inputPane(paneId, `${command}\r`);
       await emitActivity(conversationId, `Waiting for ${titleCase(agentType)} to connect`, 'info');
       await props.onRefresh();
       toast(`${agentType} launch sent to terminal`, 'success');
@@ -365,6 +403,46 @@ export function ConversationView(props: {
       }),
     [effort, fastMode, messages, model, permissionMode, planMode, selectedModelLabel, usageSummary],
   );
+  const importableConversations = useMemo(
+    () =>
+      (props.conversations ?? [])
+        .filter((conversation) => (!props.projectId || conversation.projectId === props.projectId) && conversation.id !== props.conversationId)
+        .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
+    [props.conversations, props.conversationId, props.projectId],
+  );
+
+  function importConversation(id?: string) {
+    const conversationId = id || importConversationId || importableConversations[0]?.id;
+    if (!conversationId) return;
+    if (props.activePaneId) {
+      props.onPaneConversation?.(props.activePaneId, conversationId);
+      props.onPaneMode?.(props.activePaneId, 'conversation');
+    }
+    props.onConversation(conversationId);
+  }
+
+  async function importAgentHistory() {
+    if (!props.api) return;
+    const history = agentHistory.find((item) => item.id === (importHistoryId || agentHistory[0]?.id));
+    if (!history) return;
+    setImportingHistory(true);
+    try {
+      const result = await props.api.importAgentHistory({ projectId: props.projectId, path: history.path, agentType: history.agentType });
+      const conversationId = result.conversation.id;
+      if (props.activePaneId) {
+        props.onPaneConversation?.(props.activePaneId, conversationId);
+        props.onPaneMode?.(props.activePaneId, 'conversation');
+      }
+      props.onConversation(conversationId);
+      setMessages(result.messages);
+      await props.onRefresh();
+      toast('Agent history imported', 'success');
+    } catch (error) {
+      toastError(error, 'Could not import agent history');
+    } finally {
+      setImportingHistory(false);
+    }
+  }
 
   function defaultModelForAgent(nextAgent: string) {
     const entry = agentCatalog.find((item) => item.id === nextAgent);
@@ -388,6 +466,42 @@ export function ConversationView(props: {
             <Sparkles size={28} />
             <span>No messages</span>
             <small className="muted">{session ? statusText : 'Start an agent session'}</small>
+            {!props.conversationId && importableConversations.length > 0 ? (
+              <div className="empty-actions import-conversation">
+                <select
+                  aria-label="Import conversation"
+                  value={importConversationId || importableConversations[0]?.id || ''}
+                  onChange={(event) => setImportConversationId(event.target.value)}
+                >
+                  {importableConversations.map((conversation) => (
+                    <option key={conversation.id} value={conversation.id}>
+                      {conversation.title}
+                    </option>
+                  ))}
+                </select>
+                <button className="ghost-sm" onClick={() => importConversation()}>
+                  <MessageSquare size={14} /> Import conversation
+                </button>
+              </div>
+            ) : null}
+            {!props.conversationId && agentHistory.length > 0 ? (
+              <div className="empty-actions import-conversation">
+                <select
+                  aria-label="Import agent history"
+                  value={importHistoryId || agentHistory[0]?.id || ''}
+                  onChange={(event) => setImportHistoryId(event.target.value)}
+                >
+                  {agentHistory.map((history) => (
+                    <option key={history.id} value={history.id}>
+                      {titleCase(history.agentType)} · {history.title}
+                    </option>
+                  ))}
+                </select>
+                <button className="ghost-sm" disabled={importingHistory} onClick={() => void importAgentHistory()}>
+                  <MessageSquare size={14} /> Import agent history
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : (
           <ChatStreamView items={items} onOpenFile={props.onOpenFile} />
