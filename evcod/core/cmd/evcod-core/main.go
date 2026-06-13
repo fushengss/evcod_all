@@ -25,6 +25,7 @@ func run() error {
 	fs := flag.NewFlagSet("evcod-core", flag.ExitOnError)
 	fs.StringVar(&cfg.Bind, "bind", cfg.Bind, "HTTP bind address")
 	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "state database path")
+	fs.StringVar(&cfg.WebUIDir, "webui-dir", cfg.WebUIDir, "built WebUI directory to serve from the core HTTP server")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return err
 	}

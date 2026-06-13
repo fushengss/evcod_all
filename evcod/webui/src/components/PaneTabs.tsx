@@ -38,7 +38,15 @@ export function PaneTabs(props: {
           const selected = !documentActive && pane.id === props.activePaneId;
           return (
             <div className={cx('term-tab', selected && 'selected', isChat && 'chat')} key={pane.id}>
-              <button className="term-tab-main" onClick={() => props.onActivate(pane.id)} title={pane.cwd}>
+              <button
+                className="term-tab-main"
+                data-pane-id={pane.id}
+                onPointerDown={(event) => {
+                  if (event.button === 0) props.onActivate(pane.id);
+                }}
+                onClick={() => props.onActivate(pane.id)}
+                title={pane.cwd}
+              >
                 <span className={cx('term-dot', pane.status === 'running' ? 'live' : 'dead')} />
                 {isChat ? <MessageSquare size={13} /> : <TerminalSquare size={13} />}
                 <span className="term-tab-title">{pane.title}</span>

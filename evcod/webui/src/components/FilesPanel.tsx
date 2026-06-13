@@ -313,7 +313,14 @@ export function FilesPanel(props: {
             <div
               className={cx('tree-row', entry.isDir && 'dir', isSelected && 'active')}
               key={entry.path}
+              draggable
               style={{ paddingLeft: 6 + depth * 13 }}
+              onDragStart={(event) => {
+                event.dataTransfer.effectAllowed = 'link';
+                event.dataTransfer.setData('application/x-evcod-file-path', entry.path);
+                event.dataTransfer.setData('application/x-evcod-file-paths', JSON.stringify([entry.path]));
+                event.dataTransfer.setData('text/plain', entry.path);
+              }}
               onClick={() => (entry.isDir ? void toggleDir(entry) : void openFile(entry))}
             >
               <span className="tree-twist">

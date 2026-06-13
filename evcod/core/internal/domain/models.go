@@ -68,17 +68,120 @@ type ChatMessage struct {
 	Payload        map[string]any `json:"payload,omitempty"`
 }
 
+type AgentTurn struct {
+	ID                string         `json:"id"`
+	ConversationID    string         `json:"conversationId"`
+	UserMessageID     string         `json:"userMessageId,omitempty"`
+	Source            string         `json:"source,omitempty"`
+	Status            string         `json:"status"`
+	AttemptID         string         `json:"attemptId,omitempty"`
+	ConsumerID        string         `json:"consumerId,omitempty"`
+	ProviderSessionID string         `json:"providerSessionId,omitempty"`
+	RequestedAt       string         `json:"requestedAt"`
+	ConsumedAt        string         `json:"consumedAt,omitempty"`
+	AcceptedAt        string         `json:"acceptedAt,omitempty"`
+	InvokedAt         string         `json:"invokedAt,omitempty"`
+	CompletedAt       string         `json:"completedAt,omitempty"`
+	FailedAt          string         `json:"failedAt,omitempty"`
+	CancelledAt       string         `json:"cancelledAt,omitempty"`
+	Error             string         `json:"error,omitempty"`
+	Payload           map[string]any `json:"payload,omitempty"`
+}
+
+type TimelineEvent struct {
+	Seq            int64          `json:"seq"`
+	Epoch          string         `json:"epoch"`
+	ConversationID string         `json:"conversationId"`
+	TurnID         string         `json:"turnId,omitempty"`
+	Kind           string         `json:"kind"`
+	Payload        map[string]any `json:"payload,omitempty"`
+	CreatedAt      string         `json:"createdAt"`
+}
+
+type PermissionRequest struct {
+	ID             string         `json:"id"`
+	ConversationID string         `json:"conversationId"`
+	TurnID         string         `json:"turnId,omitempty"`
+	ToolName       string         `json:"toolName,omitempty"`
+	Action         string         `json:"action,omitempty"`
+	Resources      []string       `json:"resources,omitempty"`
+	Risk           string         `json:"risk,omitempty"`
+	Choices        []string       `json:"choices,omitempty"`
+	DefaultChoice  string         `json:"defaultChoice,omitempty"`
+	Status         string         `json:"status"`
+	Response       string         `json:"response,omitempty"`
+	Responder      string         `json:"responder,omitempty"`
+	ExpiresAt      string         `json:"expiresAt,omitempty"`
+	CreatedAt      string         `json:"createdAt"`
+	RespondedAt    string         `json:"respondedAt,omitempty"`
+	Payload        map[string]any `json:"payload,omitempty"`
+}
+
+type QueuedMessage struct {
+	ID             string         `json:"id"`
+	ConversationID string         `json:"conversationId"`
+	Content        string         `json:"content"`
+	Source         string         `json:"source"`
+	Status         string         `json:"status"`
+	ScheduledAt    string         `json:"scheduledAt,omitempty"`
+	CreatedAt      string         `json:"createdAt"`
+	UpdatedAt      string         `json:"updatedAt"`
+	ConsumedAt     string         `json:"consumedAt,omitempty"`
+	TurnID         string         `json:"turnId,omitempty"`
+	Payload        map[string]any `json:"payload,omitempty"`
+}
+
+type AuditLogEntry struct {
+	ID             string         `json:"id"`
+	Action         string         `json:"action"`
+	Category       string         `json:"category"`
+	Resource       string         `json:"resource,omitempty"`
+	ProjectID      string         `json:"projectId,omitempty"`
+	WorktreeID     string         `json:"worktreeId,omitempty"`
+	ConversationID string         `json:"conversationId,omitempty"`
+	PaneID         string         `json:"paneId,omitempty"`
+	Actor          string         `json:"actor,omitempty"`
+	RemoteAddr     string         `json:"remoteAddr,omitempty"`
+	UserAgent      string         `json:"userAgent,omitempty"`
+	Outcome        string         `json:"outcome"`
+	CreatedAt      string         `json:"createdAt"`
+	Metadata       map[string]any `json:"metadata,omitempty"`
+}
+
+type DeviceToken struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Token       string   `json:"token,omitempty"`
+	TokenHash   string   `json:"tokenHash,omitempty"`
+	TokenPrefix string   `json:"tokenPrefix,omitempty"`
+	Scopes      []string `json:"scopes"`
+	Revoked     bool     `json:"revoked"`
+	CreatedAt   string   `json:"createdAt"`
+	UpdatedAt   string   `json:"updatedAt"`
+	LastSeenAt  string   `json:"lastSeenAt,omitempty"`
+}
+
+type TokenAuth struct {
+	Valid   bool     `json:"valid"`
+	TokenID string   `json:"tokenId,omitempty"`
+	Name    string   `json:"name,omitempty"`
+	Scopes  []string `json:"scopes,omitempty"`
+	Legacy  bool     `json:"legacy,omitempty"`
+}
+
 type AgentSession struct {
-	ID             string  `json:"id"`
-	ConversationID string  `json:"conversationId"`
-	PaneID         *string `json:"paneId,omitempty"`
-	AgentType      string  `json:"agentType"`
-	Status         string  `json:"status"`
-	LockOwner      *string `json:"lockOwner,omitempty"`
-	LockVersion    int64   `json:"lockVersion"`
-	TurnID         *string `json:"turnId,omitempty"`
-	CreatedAt      string  `json:"createdAt"`
-	UpdatedAt      string  `json:"updatedAt"`
+	ID                string  `json:"id"`
+	ConversationID    string  `json:"conversationId"`
+	PaneID            *string `json:"paneId,omitempty"`
+	AgentType         string  `json:"agentType"`
+	Status            string  `json:"status"`
+	StatusReason      string  `json:"statusReason,omitempty"`
+	ProviderSessionID string  `json:"providerSessionId,omitempty"`
+	LockOwner         *string `json:"lockOwner,omitempty"`
+	LockVersion       int64   `json:"lockVersion"`
+	TurnID            *string `json:"turnId,omitempty"`
+	CreatedAt         string  `json:"createdAt"`
+	UpdatedAt         string  `json:"updatedAt"`
 }
 
 type AgentModel struct {

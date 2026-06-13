@@ -18,8 +18,10 @@ import { useAppStore } from '../store';
 import { toast, toastError } from '../feedback';
 import { Markdown } from '../markdown';
 import { chatMessagesToStreamItems } from '../chat/chatStreamAdapter';
+import { createTimelineRenderState, reduceTimelineEvents, type TimelineRenderState } from '../chat/timelineRenderState';
+import type { InteractiveRequestStreamItem } from '../chat/streamTypes';
 import { compactJson, isThinkingMessage, parseThinking, parseTool, parseUsage } from '../messageParts';
-import type { AgentCatalogEntry, AgentHistoryItem, AgentSession, ChatMessage, Conversation, RpcEvent } from '../types';
+import type { AgentCatalogEntry, AgentHistoryItem, AgentSession, ChatMessage, Conversation, QueuedMessage, RpcEvent, TimelineEvent } from '../types';
 import { ChatStreamView } from './chat/ChatStreamView';
 import {
   ComposerInput,
@@ -66,8 +68,14 @@ export function ConversationView(props: {
   onOpenFile?: (path: string) => void;
   onRefresh: () => Promise<void>;
 }) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [session, setSession] = useState<AgentSession | undefined>();
+  const [timelineState, setTimelineState] = useState<TimelineRenderState>(() => createTimelineRenderState());
+  const timelineStateRef = useRef(timelineState);
+  const timelineConversationRef = useRef<string | undefined>(props.conversationId);
+  const timelineCatchupRef = useRef<Promise<void>>(Promise.resolve());
+  const messages = timelineState.messages;
+  const permissions = timelineState.permissions;
+  const queuedMessages = timelineState.queuedMessages;
+  const session = timelineState.session;
   const frontendSettings = useAppStore((state) => state.frontendSettings);
   const activeCore = useAppStore((state) => {
     const activeCoreId = state.activeCoreId;
@@ -82,6 +90,7 @@ export function ConversationView(props: {
   const [fastMode, setFastMode] = useState(false);
   const [planMode, setPlanMode] = useState(false);
   const [draft, setDraft] = useState('');
+  const [autocompletePaths, setAutocompletePaths] = useState<string[]>([]);
   const [importConversationId, setImportConversationId] = useState('');
   const [agentHistory, setAgentHistory] = useState<AgentHistoryItem[]>([]);
   const [importHistoryId, setImportHistoryId] = useState('');
@@ -92,6 +101,10 @@ export function ConversationView(props: {
   const listRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const processedEventSeqRef = useRef(0);
+
+  useEffect(() => {
+    timelineStateRef.current = timelineState;
+  }, [timelineState]);
 
   useEffect(() => {
     if (!props.api) {
@@ -117,16 +130,25 @@ export function ConversationView(props: {
 
   useEffect(() => {
     if (!props.api || !props.conversationId) {
-      setMessages([]);
-      setSession(undefined);
+      const empty = createTimelineRenderState();
+      timelineStateRef.current = empty;
+      timelineConversationRef.current = undefined;
+      setTimelineState(empty);
       return undefined;
     }
     let active = true;
-    Promise.all([props.api.listMessages(props.conversationId), props.api.listAgentSessions(props.conversationId)])
-      .then(([messageItems, sessions]) => {
+    processedEventSeqRef.current = 0;
+    const empty = createTimelineRenderState();
+    timelineStateRef.current = empty;
+    timelineConversationRef.current = props.conversationId;
+    setTimelineState(empty);
+    Promise.all([collectTimeline(props.api, props.conversationId, 0), props.api.listAgentSessions(props.conversationId).catch(() => [] as AgentSession[])])
+      .then(([timeline, sessions]) => {
         if (!active) return;
-        setMessages(messageItems);
-        applyLoadedSession(sessions[0]);
+        const reduced = withSessionFallback(reduceTimelineEvents(createTimelineRenderState(), timeline), sessions[0]);
+        timelineStateRef.current = reduced;
+        timelineConversationRef.current = props.conversationId;
+        setTimelineState(reduced);
       })
       .catch((error) => {
         if (active) toastError(error, 'Could not load conversation');
@@ -135,6 +157,32 @@ export function ConversationView(props: {
       active = false;
     };
   }, [activeCore?.defaultAgentType, frontendSettings.defaultAgentType, props.api, props.conversationId]);
+
+  useEffect(() => {
+    if (!props.api || !props.projectId) {
+      setAutocompletePaths([]);
+      return undefined;
+    }
+    let active = true;
+    async function loadPaths() {
+      if (!props.api || !props.projectId) return;
+      const root = await props.api.listFiles(props.projectId).catch(() => []);
+      const paths = new Set<string>();
+      for (const entry of root) {
+        paths.add(entry.path);
+      }
+      const dirs = root.filter((entry) => entry.isDir).slice(0, 12);
+      const nested = await Promise.all(dirs.map((entry) => props.api!.listFiles(props.projectId!, entry.path).catch(() => [])));
+      for (const entries of nested) {
+        for (const entry of entries) paths.add(entry.path);
+      }
+      if (active) setAutocompletePaths(Array.from(paths).sort((left, right) => left.localeCompare(right)).slice(0, 240));
+    }
+    void loadPaths();
+    return () => {
+      active = false;
+    };
+  }, [props.api, props.projectId]);
 
   useEffect(() => {
     if (!props.api || props.conversationId) {
@@ -156,11 +204,14 @@ export function ConversationView(props: {
   }, [props.api, props.conversationId, props.projectId]);
 
   useEffect(() => {
-    if (!session) {
-      const nextAgent = activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType;
-      setAgentType(nextAgent);
-      setModel(defaultModelForAgent(nextAgent));
+    if (session?.agentType) {
+      setAgentType(session.agentType);
+      setModel(defaultModelForAgent(session.agentType));
+      return;
     }
+    const nextAgent = activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType;
+    setAgentType(nextAgent);
+    setModel(defaultModelForAgent(nextAgent));
   }, [activeCore?.defaultAgentType, activeCore?.defaultOpenCodeModel, frontendSettings.defaultAgentType, frontendSettings.defaultOpenCodeModel, session]);
 
   useEffect(() => {
@@ -175,43 +226,12 @@ export function ConversationView(props: {
     if (nextEvents.length > 0) {
       processedEventSeqRef.current = Math.max(processedEventSeqRef.current, ...nextEvents.map((event) => event.seq ?? 0));
     }
-    for (const event of nextEvents) {
-      if (event.payload.conversationId !== props.conversationId) continue;
-      if (event.event === 'message.stream') {
-        const message = event.payload.message as ChatMessage | undefined;
-        if (message) setMessages((items) => upsertMessage(items, message));
-      } else if (event.event === 'message.delta') {
-        const message = event.payload.message as ChatMessage | undefined;
-        const messageId = event.payload.messageId as string | undefined;
-        const delta = String(event.payload.delta ?? '');
-        const status = event.payload.status as string | undefined;
-        setMessages((items) => {
-          if (message) return upsertMessage(items, message);
-          if (!messageId) return items;
-          return items.map((item) => (item.id === messageId ? { ...item, content: item.content + delta, status } : item));
-        });
-      } else if (event.event === 'message.status') {
-        const message = event.payload.message as ChatMessage | undefined;
-        if (message) setMessages((items) => upsertMessage(items, message));
-      } else if (
-        event.event === 'agent.session.bound' ||
-        event.event === 'agent.session.updated' ||
-        event.event === 'agent.lock.changed' ||
-        event.event === 'agent.cancel.requested'
-      ) {
-        const next = event.payload.session as AgentSession | undefined;
-        if (next) {
-          setSession(next);
-          if (next.agentType) {
-            setAgentType(next.agentType);
-            setModel(defaultModelForAgent(next.agentType));
-          }
-        }
-      }
+    if (nextEvents.some((event) => event.payload.conversationId === props.conversationId && isConversationTimelineKind(event.event))) {
+      void catchUpTimeline(props.conversationId);
     }
   }, [props.events, props.conversationId]);
 
-  const items = useMemo(() => chatMessagesToStreamItems(messages), [messages]);
+  const items = useMemo(() => chatMessagesToStreamItems(messages, permissions), [messages, permissions]);
 
   useEffect(() => {
     if (stickToBottomRef.current) {
@@ -225,24 +245,37 @@ export function ConversationView(props: {
     stickToBottomRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 96;
   }
 
-  function applyLoadedSession(next: AgentSession | undefined) {
-    setSession(next);
-    if (next?.agentType) {
-      setAgentType(next.agentType);
-      setModel(defaultModelForAgent(next.agentType));
-      return;
-    }
-    const nextAgent = activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType;
-    setAgentType(nextAgent);
-    setModel(defaultModelForAgent(nextAgent));
+  async function reloadTimeline(conversationId: string) {
+    if (!props.api) return;
+    const [timeline, sessions] = await Promise.all([collectTimeline(props.api, conversationId, 0), props.api.listAgentSessions(conversationId).catch(() => [] as AgentSession[])]);
+    const reduced = withSessionFallback(reduceTimelineEvents(createTimelineRenderState(), timeline), sessions[0]);
+    timelineStateRef.current = reduced;
+    timelineConversationRef.current = conversationId;
+    setTimelineState(reduced);
+  }
+
+  function catchUpTimeline(conversationId = props.conversationId) {
+    if (!props.api || !conversationId) return Promise.resolve();
+    const run = async () => {
+      if (!props.api) return;
+      const timeline = await collectTimeline(props.api, conversationId, timelineStateRef.current.lastSeq);
+      if (timeline.length === 0) return;
+      if (timelineConversationRef.current && timelineConversationRef.current !== conversationId) return;
+      setTimelineState((current) => {
+        const next = reduceTimelineEvents(current, timeline);
+        timelineStateRef.current = next;
+        timelineConversationRef.current = conversationId;
+        return next;
+      });
+    };
+    timelineCatchupRef.current = timelineCatchupRef.current.then(run, run);
+    return timelineCatchupRef.current;
   }
 
   async function syncConversation() {
     if (!props.api || !props.conversationId) return;
     try {
-      const [messageItems, sessions] = await Promise.all([props.api.listMessages(props.conversationId), props.api.listAgentSessions(props.conversationId)]);
-      setMessages(messageItems);
-      applyLoadedSession(sessions[0]);
+      await reloadTimeline(props.conversationId);
       toast('Conversation synced', 'success');
     } catch (error) {
       toastError(error, 'Could not sync conversation');
@@ -268,7 +301,7 @@ export function ConversationView(props: {
       source: 'agent',
       payload: { activityType },
     });
-    setMessages((items) => upsertMessage(items, message));
+    await catchUpTimeline(conversationId);
     return message;
   }
 
@@ -307,7 +340,7 @@ export function ConversationView(props: {
         permissionMode,
       });
       const next = launched.session;
-      setSession(next);
+      await catchUpTimeline(conversationId);
       await emitActivity(conversationId, `Launching ${titleCase(agentType)} in the native terminal`, 'info');
       await emitActivity(conversationId, `Waiting for ${titleCase(agentType)} to connect`, 'info');
       await props.onRefresh();
@@ -326,7 +359,8 @@ export function ConversationView(props: {
     setCancelling(true);
     try {
       await emitActivity(session.conversationId, `Cancel requested for ${titleCase(session.agentType)}`, 'info').catch(() => undefined);
-      setSession(await props.api.cancelAgentSession(session.id, 'web'));
+      await props.api.cancelAgentSession(session.id, 'web');
+      await catchUpTimeline(session.conversationId);
     } catch (error) {
       toastError(error, 'Could not cancel turn');
     } finally {
@@ -360,10 +394,10 @@ export function ConversationView(props: {
       if (!conversationId) return false;
       setDraft('');
       const agentContent = buildAgentPrompt(content, { fastMode, planMode, effort, permissionMode });
-      const result = await props.api.sendMessage(conversationId, content, {
+      await props.api.sendMessage(conversationId, content, {
         payload: buildSendPayload(content, agentContent, { fastMode, planMode, effort, permissionMode }),
       });
-      setMessages((items) => result.messages.reduce(upsertMessage, items));
+      await catchUpTimeline(conversationId);
       return true;
     } catch (error) {
       toastError(error, 'Could not send message');
@@ -373,10 +407,76 @@ export function ConversationView(props: {
     }
   }
 
+  async function enqueueDraft(content: string, scheduledAt?: string) {
+    if (!props.api) {
+      toast('Connect a core first', 'error');
+      return false;
+    }
+    const trimmed = content.trim();
+    if (!trimmed || sending || starting) return false;
+    try {
+      const ensured = await ensureConversation();
+      const conversationId = ensured?.id;
+      if (!conversationId) return false;
+      const agentContent = buildAgentPrompt(trimmed, { fastMode, planMode, effort, permissionMode });
+      await props.api.enqueueMessage(conversationId, {
+        content: trimmed,
+        source: 'web',
+        scheduledAt,
+        payload: buildSendPayload(trimmed, agentContent, { fastMode, planMode, effort, permissionMode }),
+      });
+      await catchUpTimeline(conversationId);
+      setDraft('');
+      toast(scheduledAt ? 'Message scheduled' : 'Message queued', 'success');
+      return true;
+    } catch (error) {
+      toastError(error, 'Could not queue message');
+      return false;
+    }
+  }
+
+  async function sendQueued(queuedMessage: QueuedMessage) {
+    if (!props.api || sending || starting) return;
+    setSending(true);
+    try {
+      let activeSession = session;
+      if (!activeSession) {
+        activeSession = await startAgent();
+        if (!activeSession) return;
+      }
+      await props.api.sendQueuedMessage(queuedMessage.conversationId, queuedMessage.id);
+      await catchUpTimeline(queuedMessage.conversationId);
+    } catch (error) {
+      toastError(error, 'Could not send queued message');
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function cancelQueued(queuedMessage: QueuedMessage) {
+    if (!props.api) return;
+    try {
+      await props.api.cancelQueuedMessage(queuedMessage.conversationId, queuedMessage.id);
+      await catchUpTimeline(queuedMessage.conversationId);
+    } catch (error) {
+      toastError(error, 'Could not cancel queued message');
+    }
+  }
+
+  async function respondInteractiveRequest(item: InteractiveRequestStreamItem, response: string) {
+    if (!props.api) return;
+    try {
+      await props.api.respondPermission(item.message.conversationId, item.permissionId, response, 'web');
+      await catchUpTimeline(item.message.conversationId);
+    } catch (error) {
+      toastError(error, 'Could not send response');
+    }
+  }
+
   const lockedByTerminal = session ? isLockedByTerminal(session) : false;
   const locked = Boolean(session?.lockOwner);
   const composerBusy = sending || starting || lockedByTerminal;
-  const statusText = session ? `${session.agentType} / ${session.status}` : 'No agent bound';
+  const statusText = session ? `${session.agentType} / ${agentLifecycleLabel(session)}` : 'No agent bound';
   const catalogEntries = useMemo(() => buildCatalogEntries(agentCatalog, agentType), [agentCatalog, agentType]);
   const agentOptions = useMemo(
     () =>
@@ -434,7 +534,7 @@ export function ConversationView(props: {
         props.onPaneMode?.(props.activePaneId, 'conversation');
       }
       props.onConversation(conversationId);
-      setMessages(result.messages);
+      await reloadTimeline(conversationId);
       await props.onRefresh();
       toast('Agent history imported', 'success');
     } catch (error) {
@@ -504,7 +604,7 @@ export function ConversationView(props: {
             ) : null}
           </div>
         ) : (
-          <ChatStreamView items={items} onOpenFile={props.onOpenFile} />
+          <ChatStreamView items={items} onOpenFile={props.onOpenFile} onRespondInteractiveRequest={respondInteractiveRequest} />
         )}
       </div>
       <ComposerInput
@@ -530,6 +630,11 @@ export function ConversationView(props: {
         contextSummary={contextSummary}
         usageSummary={usageSummary}
         onSyncConversation={syncConversation}
+        autocompletePaths={autocompletePaths}
+        queuedMessages={queuedMessages}
+        onQueueDraft={enqueueDraft}
+        onSendQueued={sendQueued}
+        onCancelQueued={cancelQueued}
         session={session}
         statusText={statusText}
         disabled={composerBusy}
@@ -539,6 +644,51 @@ export function ConversationView(props: {
         cancelling={cancelling}
       />
     </div>
+  );
+}
+
+async function collectTimeline(api: CoreApi, conversationId: string, afterSeq: number) {
+  const timeline: TimelineEvent[] = [];
+  let cursor = afterSeq;
+  for (;;) {
+    const batch = await api.listTimeline(conversationId, { afterSeq: cursor, limit: 500 });
+    if (batch.length === 0) break;
+    timeline.push(...batch);
+    cursor = Math.max(cursor, ...batch.map((event) => event.seq));
+    if (batch.length < 500) break;
+  }
+  return timeline;
+}
+
+function withSessionFallback(state: TimelineRenderState, session: AgentSession | undefined): TimelineRenderState {
+  if (state.session || !session) return state;
+  return { ...state, session };
+}
+
+function isConversationTimelineKind(kind: string) {
+  return (
+    kind === 'message.stream' ||
+    kind === 'message.delta' ||
+    kind === 'message.status' ||
+    kind === 'queue.created' ||
+    kind === 'queue.updated' ||
+    kind === 'queue.cancelled' ||
+    kind === 'queue.consumed' ||
+    kind === 'permission.requested' ||
+    kind === 'permission.responded' ||
+    kind === 'agent.session.bound' ||
+    kind === 'agent.session.updated' ||
+    kind === 'agent.lifecycle.changed' ||
+    kind === 'agent.lock.changed' ||
+    kind === 'agent.cancel.requested' ||
+    kind === 'turn.accepted' ||
+    kind === 'turn.started' ||
+    kind === 'turn.cancelling' ||
+    kind === 'turn.completed' ||
+    kind === 'turn.failed' ||
+    kind === 'turn.cancelled' ||
+    kind === 'turn.rejected' ||
+    kind === 'turn.retried'
   );
 }
 
@@ -664,20 +814,37 @@ function ThinkingMessage({ message }: { message: ChatMessage }) {
   );
 }
 
-function upsertMessage(items: ChatMessage[], message: ChatMessage) {
-  const index = items.findIndex((item) => item.id === message.id);
-  if (index < 0) return [...items, message].sort(bySeq);
-  const next = [...items];
-  next[index] = message;
-  return next.sort(bySeq);
-}
-
 function bySeq(a: ChatMessage, b: ChatMessage) {
   return (a.seq ?? 0) - (b.seq ?? 0) || a.createdAt.localeCompare(b.createdAt);
 }
 
 function isLockedByTerminal(session: AgentSession) {
   return Boolean(session.lockOwner && session.lockOwner !== 'web');
+}
+
+function agentLifecycleLabel(session: AgentSession) {
+  switch (session.status) {
+    case 'initializing':
+      return 'initializing';
+    case 'pending_turn':
+      return 'pending turn';
+    case 'blocked_on_permission':
+      return 'blocked on permission';
+    case 'cancelling':
+      return 'cancelling';
+    case 'error':
+      return session.statusReason ? `error: ${session.statusReason}` : 'error';
+    case 'closed':
+      return 'closed';
+    case 'running':
+      return 'running';
+    case 'idle':
+      return 'idle';
+    case 'unbound':
+      return 'unbound';
+    default:
+      return session.status || 'idle';
+  }
 }
 
 function buildCatalogEntries(catalog: AgentCatalogEntry[], currentAgent: string) {

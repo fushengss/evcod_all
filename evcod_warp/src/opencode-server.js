@@ -114,6 +114,7 @@ function normalizeOpencodePart(rawPart, index, messageId, messageRole) {
       input: state.input ?? part.input ?? state.arguments ?? part.arguments ?? state.args ?? part.args,
       output: state.output ?? state.result ?? part.output ?? part.result,
       error: state.error ?? part.error ?? (status === 'error' || status === 'failed' ? state.output ?? part.output : undefined),
+      raw: part,
     }];
   }
   if (isReasoningPart(type, part)) {

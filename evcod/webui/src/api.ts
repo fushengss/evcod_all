@@ -2,6 +2,7 @@ import type {
   AgentCatalog,
   AgentHistoryItem,
   AgentSession,
+  AgentTurn,
   ChatMessage,
   CoreConnection,
   CoreRuntimeSettings,
@@ -23,8 +24,11 @@ import type {
   HostPerformance,
   HostPort,
   HostProcess,
+  PermissionRequest,
+  QueuedMessage,
   TerminalPane,
   TerminalSnapshot,
+  TimelineEvent,
   Worktree,
   WorkspaceTab,
 } from './types';
@@ -381,6 +385,32 @@ export class CoreApi {
     return this.request<ChatMessage[]>(`/api/conversations/${conversationId}/messages`);
   }
 
+  listTurns(conversationId: string) {
+    return this.request<AgentTurn[]>(`/api/conversations/${conversationId}/turns`);
+  }
+
+  retryTurn(conversationId: string, turnId: string, source = 'web') {
+    return this.request<{ messages: ChatMessage[]; queuedMessage: QueuedMessage; sourceTurn: AgentTurn }>(`/api/conversations/${conversationId}/turns/${turnId}/retry`, {
+      method: 'POST',
+      body: JSON.stringify({ source }),
+    });
+  }
+
+  rejectTurn(conversationId: string, turnId: string, input: { consumerId?: string; reason?: string } = {}) {
+    return this.request<AgentTurn>(`/api/conversations/${conversationId}/turns/${turnId}/reject`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  listTimeline(conversationId: string, options: { afterSeq?: number; limit?: number } = {}) {
+    const params = new URLSearchParams();
+    if (options.afterSeq) params.set('afterSeq', String(options.afterSeq));
+    if (options.limit) params.set('limit', String(options.limit));
+    const query = params.toString();
+    return this.request<TimelineEvent[]>(`/api/conversations/${conversationId}/timeline${query ? `?${query}` : ''}`);
+  }
+
   sendMessage(conversationId: string, content: string, options: { source?: string; payload?: Record<string, unknown> } = {}) {
     return this.request<{ messages: ChatMessage[] }>(`/api/conversations/${conversationId}/messages`, {
       method: 'POST',
@@ -392,6 +422,56 @@ export class CoreApi {
     return this.request<ChatMessage>(`/api/conversations/${conversationId}/agent/messages`, {
       method: 'POST',
       body: JSON.stringify(message),
+    });
+  }
+
+  listPermissions(conversationId: string) {
+    return this.request<PermissionRequest[]>(`/api/conversations/${conversationId}/permissions`);
+  }
+
+  createPermission(conversationId: string, input: Partial<PermissionRequest>) {
+    return this.request<PermissionRequest>(`/api/conversations/${conversationId}/permissions`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  respondPermission(conversationId: string, permissionId: string, response: string, responder = 'web') {
+    return this.request<PermissionRequest>(`/api/conversations/${conversationId}/permissions/${permissionId}/respond`, {
+      method: 'POST',
+      body: JSON.stringify({ response, responder }),
+    });
+  }
+
+  listQueue(conversationId: string) {
+    return this.request<QueuedMessage[]>(`/api/conversations/${conversationId}/queue`);
+  }
+
+  enqueueMessage(conversationId: string, input: { content: string; source?: string; scheduledAt?: string; payload?: Record<string, unknown> }) {
+    return this.request<QueuedMessage>(`/api/conversations/${conversationId}/queue`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  updateQueuedMessage(conversationId: string, queuedMessageId: string, input: { content?: string; scheduledAt?: string; payload?: Record<string, unknown> }) {
+    return this.request<QueuedMessage>(`/api/conversations/${conversationId}/queue/${queuedMessageId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    });
+  }
+
+  sendQueuedMessage(conversationId: string, queuedMessageId: string) {
+    return this.request<{ messages: ChatMessage[]; queuedMessage: QueuedMessage }>(`/api/conversations/${conversationId}/queue/${queuedMessageId}/send`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  cancelQueuedMessage(conversationId: string, queuedMessageId: string) {
+    return this.request<QueuedMessage>(`/api/conversations/${conversationId}/queue/${queuedMessageId}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
   }
 
@@ -434,7 +514,7 @@ export class CoreApi {
     });
   }
 
-  updateAgentSession(id: string, patch: Partial<Pick<AgentSession, 'paneId' | 'agentType' | 'status'>>) {
+  updateAgentSession(id: string, patch: Partial<Pick<AgentSession, 'paneId' | 'agentType' | 'status' | 'statusReason' | 'providerSessionId'>>) {
     return this.request<AgentSession>(`/api/agent/sessions/${id}`, {
       method: 'PUT',
       body: JSON.stringify(patch),
@@ -448,8 +528,16 @@ export class CoreApi {
     });
   }
 
-  wsUrl() {
+  wsUrl(options: { terminalFrames?: 'binary'; tokenQuery?: boolean } = {}) {
     const endpoint = this.core.endpoint.replace(/^http/, 'ws').replace(/\/$/, '');
-    return `${endpoint}/ws/rpc?token=${encodeURIComponent(this.core.apiKey)}`;
+    const params = new URLSearchParams();
+    if (options.tokenQuery) params.set('token', this.core.apiKey);
+    if (options.terminalFrames) params.set('terminalFrames', options.terminalFrames);
+    const query = params.toString();
+    return `${endpoint}/ws/rpc${query ? `?${query}` : ''}`;
+  }
+
+  wsProtocols() {
+    return [`paseo.bearer.${this.core.apiKey}`];
   }
 }

@@ -20,7 +20,7 @@
  * @property {(input: { conversationId: string, paneId?: string }) => Promise<Record<string, unknown>>} newSession
  * @property {(input: { prompt: string, turnId: string, source: string, signal: AbortSignal }) => Promise<void>} prompt
  * @property {() => Promise<void>} cancelPrompt
- * @property {(input: { requestId: string, allow: boolean }) => Promise<void>} respondToPermission
+ * @property {(input: { requestId: string, response: string, allow: boolean, permission?: Record<string, unknown> }) => Promise<void>} respondToPermission
  * @property {() => Promise<void>} disconnect
  */
 

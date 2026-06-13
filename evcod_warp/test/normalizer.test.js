@@ -23,6 +23,73 @@ test('normalizes Claude stream-json assistant blocks', () => {
   assert.equal(messages[1].payload.toolDetail.filePath, 'a');
 });
 
+test('normalizes tool payloads to a stable cross-provider schema', () => {
+  const claude = normalizeClaudeEvent({
+    type: 'assistant',
+    message: { content: [{ type: 'tool_use', id: 'claude-tool', name: 'Read', input: { file: 'a.txt' } }] },
+  })[0];
+  assertCanonicalToolPayload(claude.payload, {
+    toolCallId: 'claude-tool',
+    name: 'Read',
+    status: 'running',
+    input: { file: 'a.txt' },
+    output: null,
+    error: null,
+  });
+
+  const codex = normalizeCodexTranscriptLine({
+    type: 'response_item',
+    payload: { type: 'function_call', call_id: 'codex-tool', name: 'shell', arguments: '{"cmd":"pwd"}' },
+  })[0];
+  assertCanonicalToolPayload(codex.payload, {
+    toolCallId: 'codex-tool',
+    name: 'shell',
+    status: 'running',
+    input: { cmd: 'pwd' },
+    output: null,
+    error: null,
+  });
+
+  const qwen = normalizeQwenTranscriptLine({
+    type: 'assistant',
+    message: { role: 'model', parts: [{ functionCall: { id: 'qwen-tool', name: 'read_file', args: { path: 'q.txt' } } }] },
+  })[0];
+  assertCanonicalToolPayload(qwen.payload, {
+    toolCallId: 'qwen-tool',
+    name: 'read_file',
+    status: 'running',
+    input: { path: 'q.txt' },
+    output: null,
+    error: null,
+  });
+
+  const gemini = normalizeGeminiTranscriptMessage({
+    type: 'gemini',
+    content: [{ functionCall: { id: 'gemini-tool', name: 'web_fetch', args: { url: 'https://example.test' } } }],
+  })[0];
+  assertCanonicalToolPayload(gemini.payload, {
+    toolCallId: 'gemini-tool',
+    name: 'web_fetch',
+    status: 'running',
+    input: { url: 'https://example.test' },
+    output: null,
+    error: null,
+  });
+
+  const acp = normalizeAcpNotification({
+    method: 'session/update',
+    params: { update: { kind: 'tool_call', toolCallId: 'acp-tool', name: 'grep', input: { pattern: 'needle' } } },
+  })[0];
+  assertCanonicalToolPayload(acp.payload, {
+    toolCallId: 'acp-tool',
+    name: 'grep',
+    status: 'running',
+    input: { pattern: 'needle' },
+    output: null,
+    error: null,
+  });
+});
+
 test('normalizes ACP notifications', () => {
   const messages = normalizeAcpNotification({ method: 'session/update', params: { update: { kind: 'thinking', text: 'plan' } } });
   assert.equal(messages[0].kind, 'reasoning');
@@ -144,6 +211,35 @@ test('normalizes permission request records into visible chat items', () => {
   assert.equal(messages[0].status, 'streaming');
   assert(messages[0].content.includes('Approve shell command'));
   assert.equal(messages[0].payload.timelineType, 'permission_request');
+});
+
+test('normalizes ask-user and input-form records into interactive chat items', () => {
+  const ask = normalizeAcpNotification({
+    method: 'session/update',
+    params: { update: { kind: 'ask_user', permissionId: 'ask-1', question: 'Which target?', choices: ['respond', 'cancel'] } },
+  });
+  assert.equal(ask[0].kind, 'ask_user');
+  assert.equal(ask[0].role, 'system');
+  assert.equal(ask[0].status, 'streaming');
+  assert(ask[0].content.includes('Which target?'));
+  assert.equal(ask[0].payload.timelineType, 'interactive_request');
+  assert.equal(ask[0].payload.interactionType, 'ask_user');
+
+  const form = normalizeAcpNotification({
+    method: 'session/update',
+    params: {
+      update: {
+        kind: 'input_form',
+        permissionId: 'form-1',
+        title: 'Deploy settings',
+        fields: [{ name: 'target', label: 'Target', type: 'text' }],
+      },
+    },
+  });
+  assert.equal(form[0].kind, 'input_form');
+  assert.equal(form[0].payload.interactionType, 'input_form');
+  assert.equal(form[0].payload.fields.length, 1);
+  assert(form[0].content.includes('Deploy settings'));
 });
 
 test('normalizes Codex TodoWrite function calls as todo lists', () => {
@@ -322,3 +418,20 @@ test('normalizes Gemini chat-file messages', () => {
   assert.equal(toolMessages[0].payload.toolDetail.type, 'fetch');
   assert.equal(toolMessages[0].payload.toolDetail.url, 'https://example.test');
 });
+
+function assertCanonicalToolPayload(payload, expected) {
+  assert.equal(payload.timelineType, 'tool_call');
+  assert.equal(payload.tool_call_id, expected.toolCallId);
+  assert.equal(payload.toolCallId, expected.toolCallId);
+  assert.equal(payload.name, expected.name);
+  assert.equal(payload.toolName, expected.name);
+  assert.equal(payload.status, expected.status);
+  assert.deepEqual(payload.input, expected.input);
+  assert.deepEqual(payload.output, expected.output);
+  assert.deepEqual(payload.error, expected.error);
+  assert(Object.hasOwn(payload, 'turn_id'));
+  assert(Object.hasOwn(payload, 'started_at'));
+  assert(Object.hasOwn(payload, 'completed_at'));
+  assert(Object.hasOwn(payload, 'raw_provider_payload'));
+  assert(Object.hasOwn(payload, 'rawProviderPayload'));
+}

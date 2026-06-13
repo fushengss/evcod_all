@@ -198,6 +198,13 @@ try {
   await page.getByText('Fake fake received: pane-a-terminal').waitFor();
   await expect(page.locator('.chat-user', { hasText: 'pane-a-terminal' })).toContainText('terminal');
 
+  await page.getByRole('textbox', { name: 'Send a prompt' }).fill('link-check README.md:1');
+  await page.getByRole('button', { name: /^Send$/ }).click();
+  await page.locator('.chat-user', { hasText: 'link-check README.md:1' }).locator('.inline-file-link', { hasText: 'README.md:1' }).click();
+  await page.locator('.term-tab.document', { hasText: 'README.md' }).waitFor();
+  await page.locator('.main-editor-title', { hasText: 'README.md' }).waitFor();
+  await page.locator('.title-actions').getByRole('button', { name: /^Chat$/ }).click();
+
   await page.locator('.term-tab-main').nth(1).click();
   await expect(page.getByText('Remote Terminal').first()).toBeVisible();
   await page.locator('.title-actions').getByRole('button', { name: /^Chat$/ }).click();

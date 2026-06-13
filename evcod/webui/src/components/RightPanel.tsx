@@ -55,11 +55,17 @@ const EVENT_TONE: Record<string, string> = {
   'message.status': 'info',
   'agent.session.bound': 'ok',
   'agent.session.updated': 'info',
+  'agent.lifecycle.changed': 'info',
   'agent.lock.changed': 'warn',
   'agent.cancel.requested': 'warn',
   'tool.call': 'warn',
   'tool.result': 'ok',
+  'turn.accepted': 'info',
   'turn.completed': 'ok',
+  'turn.failed': 'danger',
+  'turn.cancelled': 'warn',
+  'turn.rejected': 'danger',
+  'turn.retried': 'info',
   'stream.lagged': 'danger',
 };
 

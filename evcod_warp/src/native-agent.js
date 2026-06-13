@@ -98,6 +98,7 @@ export class NativeAgentController {
       paneId: this.paneId,
       agentType: this.agentType,
     });
+    await this.#updateLifecycle({ status: 'initializing', statusReason: 'native CLI starting' });
 
     const beforeSpawn = snapshotTranscriptFiles(agentConfig);
     this.discoveryBaseline = beforeSpawn;
@@ -123,6 +124,7 @@ export class NativeAgentController {
 
     this.#scheduleStartupConfirmation(agentConfig);
     this.inputReadyAt = Date.now() + agentConfig.inputReadyDelayMs;
+    await this.#updateLifecycle({ status: 'idle', statusReason: 'native CLI ready' });
     if (!waitForTranscript) {
       return { agentType: this.agentType, transcriptPath: undefined };
     }
@@ -194,6 +196,15 @@ export class NativeAgentController {
       if (message?.source === 'agent' || source === 'agent' || source === 'terminal') return;
       const turnId = String(event.payload.turnId ?? message?.turnId ?? '');
       await this.enqueuePrompt(agentPromptFromMessage(message, event.payload), turnId, source);
+    } else if (event.event === 'permission.responded') {
+      const permission = event.payload.permission ?? {};
+      const response = String(permission.response ?? event.payload.response ?? '').toLowerCase();
+      const input = nativePermissionResponseInput(this.agentType, {
+        response,
+        allow: response === 'allow' || response === 'approved' || response === 'yes',
+        permission,
+      });
+      if (input && this.paneId) await this.core.inputPane(this.paneId, input).catch(() => undefined);
     } else if (event.event === 'agent.cancel.requested') {
       if (this.paneId) await this.core.inputPane(this.paneId, '\x03').catch(() => undefined);
       await this.#completeActiveTurn('canceled').catch(() => undefined);
@@ -203,6 +214,9 @@ export class NativeAgentController {
   async enqueuePrompt(prompt, turnId, source) {
     if (!turnId || this.scheduledTurns.has(turnId)) return this.#waitForTurnInjected(turnId);
     this.scheduledTurns.add(turnId);
+    if (this.session && !this.session.lockOwner) {
+      await this.#updateLifecycle({ status: 'pending_turn', statusReason: 'turn queued' });
+    }
     if (source !== 'terminal') {
       const normalized = normalizePrompt(prompt);
       if (normalized) {
@@ -418,9 +432,7 @@ export class NativeAgentController {
       payload: { agentType: this.agentType, startup: true },
     }).catch(() => undefined);
     if (this.activeTurnId) await this.#completeActiveTurn('failed').catch(() => undefined);
-    if (this.session?.id && typeof this.core.updateSession === 'function') {
-      this.session = await this.core.updateSession(this.session.id, { status: 'error' }).catch(() => this.session);
-    }
+    await this.#updateLifecycle({ status: 'error' });
   }
 
   #scheduleImplicitCompletionIfReady(message) {
@@ -502,7 +514,13 @@ export class NativeAgentController {
     this.implicitCompletionTimers.clear();
     await this.#completeActiveTurn('failed').catch(() => undefined);
     if (this.proc && !this.proc.killed) this.proc.kill?.();
+    await this.#updateLifecycle({ status: 'closed', statusReason: 'controller stopped' });
     this.core.close?.();
+  }
+
+  async #updateLifecycle(patch) {
+    if (!this.session?.id || typeof this.core.updateSession !== 'function') return;
+    this.session = await this.core.updateSession(this.session.id, patch).catch(() => this.session);
   }
 }
 
@@ -690,6 +708,35 @@ function agentPromptFromMessage(message, payload) {
 
 function terminalSubmit(value) {
   return `${String(value ?? '').replace(/\r?\n/g, '\r')}\r`;
+}
+
+function nativePermissionResponseInput(agentType, { response, allow, permission = {} } = {}) {
+  const explicit = explicitPermissionResponseInput(response, allow, permission);
+  if (explicit) return terminalSubmit(explicit);
+  const normalizedAgent = String(agentType ?? '').toLowerCase();
+  if (normalizedAgent === 'claude') return allow ? '1\r' : '2\r';
+  if (['codex', 'gemini', 'qwen'].includes(normalizedAgent)) return allow ? 'y\r' : 'n\r';
+  return '';
+}
+
+function explicitPermissionResponseInput(response, allow, permission) {
+  const mappings = permission.providerResponseInputs ?? permission.responseInputs ?? permission.terminalInputs;
+  if (mappings && typeof mappings === 'object') {
+    const byResponse = stringFromUnknown(mappings[response]);
+    if (byResponse) return byResponse;
+    const byDecision = stringFromUnknown(mappings[allow ? 'allow' : 'deny']);
+    if (byDecision) return byDecision;
+  }
+  const direct = stringFromUnknown(permission.terminalInput ?? permission.responseInput);
+  if (direct) return direct;
+  const decisionInput = allow
+    ? stringFromUnknown(permission.allowInput ?? permission.approveInput ?? permission.acceptInput)
+    : stringFromUnknown(permission.denyInput ?? permission.rejectInput ?? permission.declineInput);
+  return decisionInput;
+}
+
+function stringFromUnknown(value) {
+  return typeof value === 'string' && value.trim() ? value : '';
 }
 
 function nativeInputReadyDelayMs(env) {

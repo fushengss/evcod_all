@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { chromium } from '@playwright/test';
+import { chromium, expect } from '@playwright/test';
 
 const exec = promisify(execFile);
 const key = (process.env.EVCOD_API_KEY ?? (await readFile(new URL('../../.tmp/e2e-key.txt', import.meta.url), 'utf8'))).trim();
@@ -133,6 +133,124 @@ try {
   await page.getByText('main.txt').first().waitFor();
   await page.locator('.tree-row', { hasText: 'README.md' }).first().click();
   await page.locator('.main-editor').waitFor();
+
+  // Composer accepts workspace path drops as @path references without attaching file bytes.
+  await page.locator('.title-actions').getByRole('button', { name: /^Chat$/ }).click();
+  await page.locator('.empty-actions').getByRole('button', { name: /New chat/i }).click();
+  const composer = page.getByRole('textbox', { name: 'Send a prompt' });
+  await composer.waitFor();
+  await composer.fill('Use ');
+  await composer.evaluate((node) => {
+    const data = new DataTransfer();
+    data.setData('application/x-evcod-file-path', 'src/main.txt');
+    data.setData('application/x-evcod-file-paths', JSON.stringify(['src/main.txt']));
+    node.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data }));
+  });
+  await expect(composer).toHaveValue('Use @src/main.txt');
+  await composer.evaluate((node) => {
+    const data = new DataTransfer();
+    data.items.add(new File([new Uint8Array([137, 80, 78, 71])], 'pasted-clip.png', { type: 'image/png' }));
+    node.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+  });
+  await expect(page.getByRole('button', { name: /pasted-clip\.png/i })).toBeVisible();
+  await page.getByRole('button', { name: /pasted-clip\.png/i }).click();
+  await composer.fill('/rev');
+  await page.getByRole('listbox', { name: 'Composer autocomplete' }).waitFor();
+  await page.keyboard.press('Tab');
+  await expect(composer).toHaveValue(/Please review this for bugs/);
+  await composer.fill('@main');
+  await page.getByRole('listbox', { name: 'Composer autocomplete' }).waitFor();
+  await page.keyboard.press('Tab');
+  await expect(composer).toHaveValue('@src/main.txt');
+  await composer.fill('scratch seed prompt');
+  await page.getByRole('button', { name: 'Scratchlist' }).click();
+  await page.getByRole('button', { name: 'Save draft' }).click();
+  await expect(page.getByRole('dialog', { name: 'Scratchlist' })).toContainText('scratch seed prompt');
+  await composer.fill('Use ');
+  await page.getByRole('dialog', { name: 'Scratchlist' }).getByRole('button', { name: 'scratch seed prompt' }).click();
+  await expect(composer).toHaveValue('Use scratch seed prompt');
+  await expect(page.getByRole('button', { name: /dictation/i })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await composer.fill('queued draft prompt');
+  await page.getByRole('button', { name: 'Queue draft' }).click();
+  await expect(composer).toHaveValue('');
+  await expect(page.getByLabel('Queued messages')).toContainText('queued draft prompt');
+  await page.getByLabel('Queued messages').getByRole('button', { name: 'Cancel queued message' }).click();
+  await expect(page.getByLabel('Queued messages')).toHaveCount(0);
+  await composer.fill('scheduled draft prompt');
+  await page.getByRole('button', { name: 'Schedule draft' }).click();
+  const scheduleDialog = page.getByRole('dialog', { name: 'Schedule draft' });
+  await scheduleDialog.locator('.schedule-input').fill('2099-01-01T12:30');
+  await scheduleDialog.getByRole('button', { name: 'Schedule draft' }).click();
+  await expect(composer).toHaveValue('');
+  await expect(page.getByLabel('Queued messages')).toContainText('scheduled draft prompt');
+  await page.getByLabel('Queued messages').getByRole('button', { name: 'Cancel queued message' }).click();
+
+  const conversations = await api('/api/conversations');
+  const chatConversation = conversations
+    .filter((conversation) => conversation.projectId === pid && conversation.title === 'Remote assistance')
+    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0];
+  assert(chatConversation, 'browser chat conversation was created');
+  const webTurn = await api(`/api/conversations/${chatConversation.id}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: 'web collab marker', source: 'web' }),
+  });
+  await api(`/api/conversations/${chatConversation.id}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: 'terminal collab marker', source: 'terminal' }),
+  });
+  await page.getByRole('button', { name: 'Sync' }).click();
+  await expect(page.locator('.collab-chip')).toContainText('Web + Terminal');
+
+  await api(`/api/conversations/${chatConversation.id}/agent/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      role: 'system',
+      kind: 'ask_user',
+      content: 'Pick release target',
+      turnId: webTurn.messages[0].turnId,
+      source: 'agent',
+      payload: { permissionId: 'feature-ask-user', question: 'Which target should ship?' },
+    }),
+  });
+  await page.getByRole('button', { name: 'Sync' }).click();
+  const askCard = page.locator('.interactive-request-card', { hasText: 'Which target should ship?' });
+  await askCard.waitFor();
+  await askCard.getByRole('textbox', { name: 'Response' }).fill('staging');
+  await askCard.getByRole('button', { name: 'Respond' }).click();
+  await expect(askCard).toContainText('responded');
+  await expect(askCard).toContainText('staging');
+
+  await api(`/api/conversations/${chatConversation.id}/agent/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      role: 'system',
+      kind: 'input_form',
+      content: 'Deploy settings',
+      turnId: webTurn.messages[0].turnId,
+      source: 'agent',
+      payload: {
+        permissionId: 'feature-input-form',
+        title: 'Deploy settings',
+        fields: [
+          { name: 'target', label: 'Target', type: 'text' },
+          { name: 'dryRun', label: 'Dry run', type: 'checkbox' },
+        ],
+      },
+    }),
+  });
+  await page.getByRole('button', { name: 'Sync' }).click();
+  const formCard = page.locator('.interactive-request-card', { hasText: 'Deploy settings' });
+  await formCard.waitFor();
+  await formCard.locator('input[type="text"]').fill('production');
+  await formCard.locator('input[type="checkbox"]').check();
+  await formCard.getByRole('button', { name: 'Submit' }).click();
+  await expect(formCard).toContainText('responded');
+  const permissions = await api(`/api/conversations/${chatConversation.id}/permissions`);
+  const askPermission = permissions.find((item) => item.id === 'feature-ask-user');
+  const formPermission = permissions.find((item) => item.id === 'feature-input-form');
+  assert(askPermission?.status === 'responded' && askPermission?.response === 'staging', 'ask-user card sends a response');
+  assert(formPermission?.status === 'responded' && formPermission?.response?.includes('"target":"production"'), 'input-form card submits structured values');
 
   // Git: open the panel, confirm history graph renders, then open a working-tree diff as a central tab.
   await writeFile(resolve(root, 'README.md'), '# Feature browser diff\n');

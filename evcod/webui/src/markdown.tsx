@@ -1,4 +1,5 @@
 import { createElement, Fragment, type ReactNode } from 'react';
+import { parseFileLinkSegments } from './fileLinks';
 
 // A small, dependency-free Markdown renderer. It builds React nodes directly
 // (never dangerouslySetInnerHTML) so file content can never inject markup.
@@ -46,28 +47,14 @@ function renderInline(text: string, keyBase: string, onOpenFile?: (path: string)
 
 function renderPlainText(text: string, keyBase: string, onOpenFile?: (path: string) => void): ReactNode[] {
   if (!onOpenFile) return [text];
-  const nodes: ReactNode[] = [];
-  const pattern = /((?:\.{1,2}[\\/]|[A-Za-z]:[\\/]|[A-Za-z0-9_.-]+[\\/])(?:[A-Za-z0-9_.@+ -]+[\\/])*[A-Za-z0-9_.@+ -]+\.[A-Za-z0-9_+-]{1,16}(?::\d+)?)/g;
-  let lastIndex = 0;
-  let index = 0;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) {
-    if (match.index > lastIndex) nodes.push(text.slice(lastIndex, match.index));
-    const raw = match[0];
-    const trimmed = raw.replace(/[),.;]+$/, '');
-    const trailing = raw.slice(trimmed.length);
-    const path = trimmed.replace(/:\d+$/, '');
-    nodes.push(
-      <button key={`${keyBase}-file-${index}`} type="button" className="inline-file-link" onClick={() => onOpenFile(path)} title={`Open ${path}`}>
-        {trimmed}
-      </button>,
+  return parseFileLinkSegments(text).map((segment, index) => {
+    if (segment.type === 'text') return segment.text;
+    return (
+      <button key={`${keyBase}-file-${index}`} type="button" className="inline-file-link" onClick={() => onOpenFile(segment.path)} title={`Open ${segment.path}`}>
+        {segment.text}
+      </button>
     );
-    if (trailing) nodes.push(trailing);
-    lastIndex = pattern.lastIndex;
-    index += 1;
-  }
-  if (lastIndex < text.length) nodes.push(text.slice(lastIndex));
-  return nodes.length > 0 ? nodes : [text];
+  });
 }
 
 export function Markdown({ source, onOpenFile }: { source: string; onOpenFile?: (path: string) => void }) {

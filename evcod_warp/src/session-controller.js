@@ -32,6 +32,7 @@ export class SessionController {
       paneId: this.paneId,
       agentType: this.agentType,
     });
+    await this.updateLifecycle({ status: 'initializing', statusReason: 'backend initializing' });
     await this.backend.initialize({
       agentType: this.agentType,
       cwd: process.cwd(),
@@ -39,6 +40,7 @@ export class SessionController {
       emit: (message) => this.emitAgentMessage(message),
     });
     await this.backend.newSession({ conversationId: this.conversationId, paneId: this.paneId });
+    await this.updateLifecycle({ status: 'idle', statusReason: 'backend ready' });
     return this.session;
   }
 
@@ -54,6 +56,17 @@ export class SessionController {
       if (message?.source === 'agent') return;
       const turnId = String(event.payload.turnId ?? message?.turnId ?? randomUUID());
       await this.enqueuePrompt(agentPromptFromMessage(message, event.payload), turnId, String(event.payload.source ?? message?.source ?? 'web'));
+    } else if (event.event === 'permission.responded') {
+      const permission = event.payload.permission ?? {};
+      const requestId = String(permission.id ?? permission.permissionId ?? event.payload.permissionId ?? '');
+      if (!requestId) return;
+      const response = String(permission.response ?? event.payload.response ?? '').toLowerCase();
+      await this.backend.respondToPermission({
+        requestId,
+        response,
+        allow: response === 'allow' || response === 'approved' || response === 'yes',
+        permission,
+      });
     } else if (event.event === 'agent.cancel.requested') {
       await this.backend.cancelPrompt();
       this.currentAbort?.abort();
@@ -70,6 +83,9 @@ export class SessionController {
     const normalizedTurnId = String(turnId || randomUUID());
     if (this.scheduledTurns.has(normalizedTurnId)) return this.turnQueue;
     this.scheduledTurns.add(normalizedTurnId);
+    if (this.session && !this.session.lockOwner) {
+      await this.updateLifecycle({ status: 'pending_turn', statusReason: 'turn queued' });
+    }
     this.turnQueue = this.turnQueue.catch(() => undefined).then(() => this.runPrompt(prompt, normalizedTurnId, source));
     return this.turnQueue;
   }
@@ -186,7 +202,13 @@ export class SessionController {
     this.currentAbort?.abort();
     await this.backend.disconnect();
     await this.flushAll('completed').catch(() => undefined);
+    await this.updateLifecycle({ status: 'closed', statusReason: 'controller stopped' });
     this.core.close();
+  }
+
+  async updateLifecycle(patch) {
+    if (!this.session || typeof this.core.updateSession !== 'function') return;
+    this.session = await this.core.updateSession(this.session.id, patch).catch(() => this.session);
   }
 }
 

@@ -502,6 +502,8 @@ function normalizeSpecialMessage(source, key) {
   const kind = normalizedKind(record?.kind ?? record?.type ?? record?.event ?? record?.sessionUpdate);
   if (isTodoKind(kind)) return todoListMessage(source, { key });
   if (isCompactionKind(kind)) return compactionMessage(source, key);
+  if (isAskUserKind(kind)) return askUserMessage(source, key);
+  if (isInputFormKind(kind)) return inputFormMessage(source, key);
   if (isPermissionKind(kind)) return permissionMessage(source, key);
   return undefined;
 }
@@ -543,7 +545,35 @@ function permissionMessage(source, key) {
     role: 'system',
     content: content || 'Permission requested',
     status: 'streaming',
-    payload: { ...record, timelineType: 'permission_request' },
+    payload: { ...record, timelineType: 'permission_request', interactionType: record.interactionType ?? record.interaction_type ?? 'permission' },
+    key,
+  };
+}
+
+function askUserMessage(source, key) {
+  const record = asRecord(source) ?? {};
+  const question = String(record.question ?? record.prompt ?? record.title ?? record.message ?? record.content ?? 'User input requested').trim();
+  const description = String(record.description ?? record.detail ?? record.reason ?? '').trim();
+  return {
+    kind: 'ask_user',
+    role: 'system',
+    content: [question, description].filter(Boolean).join('\n') || 'User input requested',
+    status: 'streaming',
+    payload: { ...record, timelineType: 'interactive_request', interactionType: 'ask_user' },
+    key,
+  };
+}
+
+function inputFormMessage(source, key) {
+  const record = asRecord(source) ?? {};
+  const title = String(record.title ?? record.name ?? record.prompt ?? record.message ?? record.content ?? 'Input form requested').trim();
+  const description = String(record.description ?? record.detail ?? record.reason ?? '').trim();
+  return {
+    kind: 'input_form',
+    role: 'system',
+    content: [title, description].filter(Boolean).join('\n') || 'Input form requested',
+    status: 'streaming',
+    payload: { ...record, timelineType: 'interactive_request', interactionType: 'input_form' },
     key,
   };
 }
@@ -608,6 +638,14 @@ function isPermissionKind(kind) {
     'tool_permission',
     'tool_permission_request',
   ].includes(normalizedKind(kind));
+}
+
+function isAskUserKind(kind) {
+  return ['ask_user', 'askuser', 'ask_user_request', 'user_question', 'question', 'question_request', 'input_request'].includes(normalizedKind(kind));
+}
+
+function isInputFormKind(kind) {
+  return ['input_form', 'inputform', 'input_form_request', 'form_request', 'input_requested', 'request_user_input'].includes(normalizedKind(kind));
 }
 
 // Transcript lines are already final, so streamed text/reasoning is complete.

@@ -1,4 +1,4 @@
-import type { ChatMessage } from '../types';
+import type { ChatMessage, PermissionRequest } from '../types';
 
 export type EvcodToolDetail =
   | { type: 'shell'; command: string; cwd?: string; output?: string; exitCode?: number | null }
@@ -49,6 +49,7 @@ export type EvcodStreamItem =
   | ToolCallStreamItem
   | TodoListStreamItem
   | CompactionStreamItem
+  | InteractiveRequestStreamItem
   | ActivityStreamItem
   | TurnFooterStreamItem;
 
@@ -113,6 +114,36 @@ export type CompactionStreamItem = {
   timestamp: Date;
   summary: string;
   metadata?: Record<string, unknown>;
+  turnId?: string;
+};
+
+export type InteractiveRequestField = {
+  name: string;
+  label: string;
+  type: 'text' | 'textarea' | 'number' | 'password' | 'checkbox' | 'select' | string;
+  required?: boolean;
+  placeholder?: string;
+  options?: string[];
+  value?: unknown;
+};
+
+export type InteractiveRequestStreamItem = {
+  kind: 'interactive_request';
+  id: string;
+  message: ChatMessage;
+  permission?: PermissionRequest;
+  permissionId: string;
+  interactionType: 'permission' | 'ask_user' | 'input_form' | string;
+  title: string;
+  description?: string;
+  choices: string[];
+  defaultChoice?: string;
+  fields: InteractiveRequestField[];
+  resources?: string[];
+  risk?: string;
+  response?: string;
+  status: string;
+  timestamp: Date;
   turnId?: string;
 };
 

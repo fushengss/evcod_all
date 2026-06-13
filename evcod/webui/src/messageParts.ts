@@ -51,23 +51,25 @@ export function parseTool(message: ChatMessage): ToolDisplay {
   const update = nestedUpdate(payload) ?? payload;
   const content = asRecord(update?.content);
   const id =
+    stringValue(message.payload?.tool_call_id) ??
     stringValue(message.payload?.toolCallId) ??
-    stringValue(update?.toolCallId) ??
     stringValue(update?.tool_call_id) ??
-    stringValue(content?.toolCallId) ??
+    stringValue(update?.toolCallId) ??
     stringValue(content?.tool_call_id) ??
+    stringValue(content?.toolCallId) ??
     stringValue(update?.id) ??
     message.id;
   const name =
+    stringValue(message.payload?.name) ??
     stringValue(message.payload?.toolName) ??
-    stringValue(update?.toolName) ??
     stringValue(update?.name) ??
+    stringValue(update?.toolName) ??
     stringValue(update?.title) ??
     stringValue(update?.kind) ??
     stringValue(content?.name) ??
     message.content;
-  const output = pickFirst(update?.output, update?.result, content?.output, content?.result, message.kind === 'tool_result' ? message.content : undefined);
-  const input = pickFirst(update?.input, update?.arguments, update?.params, content?.input, message.payload?.input);
+  const output = pickFirst(message.payload?.output, update?.output, update?.result, content?.output, content?.result, message.kind === 'tool_result' ? message.content : undefined);
+  const input = pickFirst(message.payload?.input, update?.input, update?.arguments, update?.params, content?.input);
   const error = pickFirst(update?.error, content?.error, message.status === 'failed' ? message.content : undefined);
   return {
     id,
@@ -76,7 +78,7 @@ export function parseTool(message: ChatMessage): ToolDisplay {
     input,
     output,
     error,
-    raw: message.payload,
+    raw: message.payload?.raw_provider_payload ?? message.payload?.rawProviderPayload ?? message.payload,
   };
 }
 

@@ -1,12 +1,13 @@
 import { Copy, Monitor, User } from 'lucide-react';
 import { formatTime } from '../../lib';
+import { parseFileLinkSegments } from '../../fileLinks';
 import type { UserStreamItem } from '../../chat/streamTypes';
 
-export function UserMessageBubble({ item, compact }: { item: UserStreamItem; compact?: boolean }) {
+export function UserMessageBubble({ item, compact, onOpenFile }: { item: UserStreamItem; compact?: boolean; onOpenFile?: (path: string) => void }) {
   return (
     <article className={compact ? 'chat-user compact' : 'chat-user'}>
       <div className="chat-user-bubble">
-        <p>{item.text}</p>
+        <p>{renderUserText(item.text, onOpenFile)}</p>
       </div>
       <div className="chat-user-meta">
         <span title={item.source === 'terminal' ? 'Typed in terminal' : 'Sent from chat'}>
@@ -20,4 +21,16 @@ export function UserMessageBubble({ item, compact }: { item: UserStreamItem; com
       </div>
     </article>
   );
+}
+
+function renderUserText(text: string, onOpenFile?: (path: string) => void) {
+  if (!onOpenFile) return text;
+  return parseFileLinkSegments(text).map((segment, index) => {
+    if (segment.type === 'text') return segment.text;
+    return (
+      <button key={index} type="button" className="inline-file-link" onClick={() => onOpenFile(segment.path)} title={`Open ${segment.path}`}>
+        {segment.text}
+      </button>
+    );
+  });
 }

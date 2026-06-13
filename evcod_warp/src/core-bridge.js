@@ -42,6 +42,61 @@ export class CoreBridge {
     return this.request(`/api/conversations/${conversationId}/messages`);
   }
 
+  async listTurns(conversationId) {
+    return this.request(`/api/conversations/${conversationId}/turns`);
+  }
+
+  async listTimeline(conversationId, { afterSeq = 0, limit = 500 } = {}) {
+    const params = new URLSearchParams();
+    if (afterSeq) params.set('afterSeq', String(afterSeq));
+    if (limit) params.set('limit', String(limit));
+    const query = params.toString();
+    return this.request(`/api/conversations/${conversationId}/timeline${query ? `?${query}` : ''}`);
+  }
+
+  async listPermissions(conversationId) {
+    return this.request(`/api/conversations/${conversationId}/permissions`);
+  }
+
+  async createPermission(conversationId, permission) {
+    return this.request(`/api/conversations/${conversationId}/permissions`, {
+      method: 'POST',
+      body: JSON.stringify(permission),
+    });
+  }
+
+  async respondPermission(conversationId, permissionId, response, responder = 'agent') {
+    return this.request(`/api/conversations/${conversationId}/permissions/${permissionId}/respond`, {
+      method: 'POST',
+      body: JSON.stringify({ response, responder }),
+    });
+  }
+
+  async listQueue(conversationId) {
+    return this.request(`/api/conversations/${conversationId}/queue`);
+  }
+
+  async enqueueMessage(conversationId, { content, source = 'web', scheduledAt, payload } = {}) {
+    return this.request(`/api/conversations/${conversationId}/queue`, {
+      method: 'POST',
+      body: JSON.stringify({ content, source, scheduledAt, payload }),
+    });
+  }
+
+  async sendQueuedMessage(conversationId, queuedMessageId) {
+    return this.request(`/api/conversations/${conversationId}/queue/${queuedMessageId}/send`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  async cancelQueuedMessage(conversationId, queuedMessageId) {
+    return this.request(`/api/conversations/${conversationId}/queue/${queuedMessageId}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
   // Type text into a pane's terminal — used to inject chat prompts into a native
   // agent TUI (claude/codex/...) that owns the pane's stdin.
   async inputPane(paneId, data) {
@@ -63,10 +118,10 @@ export class CoreBridge {
     return this.request(`/api/agent/sessions${qs}`);
   }
 
-  async acquireLock(sessionId, owner, turnId, expectedVersion) {
+  async acquireLock(sessionId, owner, turnId, expectedVersion, providerSessionId) {
     return this.request(`/api/agent/sessions/${sessionId}/lock`, {
       method: 'POST',
-      body: JSON.stringify({ owner, turnId, expectedVersion }),
+      body: JSON.stringify({ owner, turnId, expectedVersion, providerSessionId }),
     });
   }
 
@@ -116,6 +171,20 @@ export class CoreBridge {
     return this.request(`/api/conversations/${conversationId}/turns/${turnId}/complete`, {
       method: 'POST',
       body: JSON.stringify({ status }),
+    });
+  }
+
+  async rejectTurn(conversationId, turnId, consumerId, reason = '') {
+    return this.request(`/api/conversations/${conversationId}/turns/${turnId}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ consumerId, reason }),
+    });
+  }
+
+  async retryTurn(conversationId, turnId, source = 'web') {
+    return this.request(`/api/conversations/${conversationId}/turns/${turnId}/retry`, {
+      method: 'POST',
+      body: JSON.stringify({ source }),
     });
   }
 

@@ -1,9 +1,18 @@
 import { isThinkingMessage, parseThinking, parseTool, parseUsage } from '../messageParts';
-import type { ChatMessage } from '../types';
+import type { ChatMessage, PermissionRequest } from '../types';
 import { mergeToolDetails, normalizeToolDetail, normalizeToolStatus } from './toolDetail';
-import type { ActivityStreamItem, AssistantStreamItem, EvcodStreamItem, TodoListStreamItem, ToolCallStreamItem, TurnFooterStreamItem } from './streamTypes';
+import type {
+  ActivityStreamItem,
+  AssistantStreamItem,
+  EvcodStreamItem,
+  InteractiveRequestField,
+  InteractiveRequestStreamItem,
+  TodoListStreamItem,
+  ToolCallStreamItem,
+  TurnFooterStreamItem,
+} from './streamTypes';
 
-export function chatMessagesToStreamItems(messages: ChatMessage[]): EvcodStreamItem[] {
+export function chatMessagesToStreamItems(messages: ChatMessage[], permissions: PermissionRequest[] = []): EvcodStreamItem[] {
   const sorted = [...messages].sort(bySeq);
   const items: EvcodStreamItem[] = [];
   const toolIndex = new Map<string, number>();
@@ -137,6 +146,11 @@ export function chatMessagesToStreamItems(messages: ChatMessage[]): EvcodStreamI
         metadata: asRecord(message.payload),
         turnId: message.turnId,
       });
+      continue;
+    }
+
+    if (isInteractiveRequestMessage(message)) {
+      items.push(interactiveRequestItem(message, permissions, timestamp));
       continue;
     }
 
@@ -329,8 +343,148 @@ function compactionSummary(message: ChatMessage) {
   return String(payload?.summary ?? payload?.message ?? message.content ?? 'Context compacted').trim() || 'Context compacted';
 }
 
+function interactiveRequestItem(message: ChatMessage, permissions: PermissionRequest[], timestamp: Date): InteractiveRequestStreamItem {
+  const messagePayload = asRecord(message.payload) ?? {};
+  const messagePermissionId = stringFromUnknown(firstValue(messagePayload.permissionId, messagePayload.permission_id, messagePayload.requestId, messagePayload.id));
+  const fallbackId = messagePermissionId || message.id;
+  const permission =
+    permissions.find((item) => item.id === fallbackId) ??
+    permissions.find((item) => item.id === message.id || item.payload?.permissionId === fallbackId || item.payload?.id === fallbackId);
+  const permissionPayload = asRecord(permission?.payload) ?? {};
+  const payload = { ...messagePayload, ...permissionPayload };
+  const interactionType = normalizeInteractionType(firstValue(payload.interactionType, payload.interaction_type, payload.requestType, payload.request_type, message.kind));
+  const title =
+    stringFromUnknown(firstValue(permission?.action, payload.question, payload.prompt, payload.title, payload.message, payload.action, message.content)) ||
+    defaultInteractiveTitle(interactionType);
+  const description = stringFromUnknown(firstValue(payload.description, payload.detail, payload.reason));
+  const choices = permission?.choices?.length ? permission.choices : stringArrayFromUnknown(firstValue(payload.choices, payload.actions));
+  return {
+    kind: 'interactive_request',
+    id: `interactive:${permission?.id ?? fallbackId}`,
+    message,
+    permission,
+    permissionId: permission?.id ?? fallbackId,
+    interactionType,
+    title,
+    description,
+    choices: choices.length > 0 ? choices : defaultInteractiveChoices(interactionType),
+    defaultChoice: permission?.defaultChoice ?? stringFromUnknown(firstValue(payload.defaultChoice, payload.default_choice)),
+    fields: inputFieldsFromPayload(payload),
+    resources: permission?.resources?.length ? permission.resources : stringArrayFromUnknown(firstValue(payload.resources, payload.resource)),
+    risk: permission?.risk || stringFromUnknown(payload.risk),
+    response: permission?.response,
+    status: permission?.status ?? (message.status === 'streaming' ? 'pending' : message.status ?? 'pending'),
+    timestamp,
+    turnId: message.turnId,
+  };
+}
+
+function isInteractiveRequestMessage(message: ChatMessage) {
+  const payload = asRecord(message.payload);
+  const interactionType = normalizeInteractionType(firstValue(payload?.interactionType, payload?.interaction_type, payload?.requestType, payload?.request_type, message.kind));
+  return interactionType === 'permission' || interactionType === 'ask_user' || interactionType === 'input_form';
+}
+
+function normalizeInteractionType(value: unknown) {
+  const kind = normalizeToken(stringFromUnknown(value));
+  switch (kind) {
+    case 'ask_user':
+    case 'askuser':
+    case 'ask_user_request':
+    case 'user_question':
+    case 'question':
+    case 'question_request':
+      return 'ask_user';
+    case 'input_form':
+    case 'inputform':
+    case 'input_form_request':
+    case 'form_request':
+    case 'input_requested':
+    case 'request_user_input':
+      return 'input_form';
+    case 'permission':
+    case 'permissions':
+    case 'permission_request':
+    case 'permission_requested':
+    case 'approval':
+    case 'approval_request':
+    case 'approval_requested':
+    case 'tool_permission':
+    case 'tool_permission_request':
+      return 'permission';
+    default:
+      return kind || 'permission';
+  }
+}
+
+function defaultInteractiveTitle(interactionType: string) {
+  if (interactionType === 'ask_user') return 'User input requested';
+  if (interactionType === 'input_form') return 'Input form requested';
+  return 'Permission requested';
+}
+
+function defaultInteractiveChoices(interactionType: string) {
+  if (interactionType === 'ask_user') return ['respond', 'cancel'];
+  if (interactionType === 'input_form') return ['submit', 'cancel'];
+  return ['allow', 'deny'];
+}
+
+function inputFieldsFromPayload(payload: Record<string, unknown>): InteractiveRequestField[] {
+  const form = asRecord(payload.form);
+  const fields = firstArray(payload.fields, payload.inputs, form?.fields, form?.inputs);
+  if (fields) {
+    return fields.map(normalizeInputField).filter((field): field is InteractiveRequestField => Boolean(field));
+  }
+  const schema = asRecord(firstValue(payload.schema, payload.inputSchema, form?.schema));
+  const properties = asRecord(schema?.properties);
+  if (!properties) return [];
+  const required = new Set(stringArrayFromUnknown(schema?.required));
+  return Object.entries(properties)
+    .map(([name, raw]) => normalizeInputField({ name, ...(asRecord(raw) ?? {}), required: required.has(name) }))
+    .filter((field): field is InteractiveRequestField => Boolean(field));
+}
+
+function normalizeInputField(value: unknown): InteractiveRequestField | undefined {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  const name = stringFromUnknown(firstValue(record.name, record.id, record.key));
+  if (!name) return undefined;
+  const options = stringArrayFromUnknown(firstValue(record.options, record.enum, asRecord(record.schema)?.enum));
+  const schemaType = stringFromUnknown(firstValue(record.type, asRecord(record.schema)?.type)).toLowerCase();
+  const type = options.length > 0 ? 'select' : schemaType === 'boolean' ? 'checkbox' : schemaType === 'integer' ? 'number' : schemaType || 'text';
+  return {
+    name,
+    label: stringFromUnknown(firstValue(record.label, record.title, name)) || name,
+    type,
+    required: record.required === true,
+    placeholder: stringFromUnknown(record.placeholder),
+    options,
+    value: firstValue(record.value, record.default),
+  };
+}
+
 function firstArray(...values: unknown[]) {
   return values.find((value): value is unknown[] => Array.isArray(value));
+}
+
+function firstValue(...values: unknown[]) {
+  return values.find((value) => value !== undefined && value !== null && stringFromUnknown(value) !== '');
+}
+
+function stringFromUnknown(value: unknown) {
+  if (typeof value === 'string') return value.trim();
+  if (value === undefined || value === null) return '';
+  return String(value).trim();
+}
+
+function stringArrayFromUnknown(value: unknown) {
+  if (Array.isArray(value)) return value.map(stringFromUnknown).filter(Boolean);
+  const stringValue = stringFromUnknown(value);
+  return stringValue ? [stringValue] : [];
+}
+
+function normalizeToken(value: string) {
+  return value.trim().replace(/[.\s-]+/g, '_').toLowerCase();
 }
 
 function parseJsonArray(value: string) {

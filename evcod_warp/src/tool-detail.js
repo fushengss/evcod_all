@@ -6,6 +6,10 @@ function pickFirst(...values) {
   return values.find((value) => value !== undefined && value !== null && value !== '');
 }
 
+function pickFirstDefined(...values) {
+  return values.find((value) => value !== undefined);
+}
+
 function stringValue(value) {
   if (value === undefined || value === null || value === '') return undefined;
   if (typeof value === 'string') return value;
@@ -145,20 +149,38 @@ export function buildToolDetail({ toolName, input, output, error, payload, fallb
   };
 }
 
-export function buildToolPayload({ toolCallId, toolName, input, output, error, status, payload = {}, fallbackText }) {
+export function buildToolPayload({ toolCallId, toolName, turnId, input, output, error, status, payload = {}, fallbackText }) {
   const base = asRecord(payload) ?? {};
   const name = toolName ?? base.toolName ?? base.name ?? base.title ?? base.kind ?? 'tool';
   const callId = toolCallId ?? base.toolCallId ?? base.tool_call_id ?? base.call_id ?? base.id ?? String(name);
+  const resolvedTurnId = pickFirst(turnId, base.turn_id, base.turnId, base.turnID);
+  const normalizedStatus = stringValue(status ?? base.status ?? base.state) ?? 'running';
+  const startedAt = stringValue(pickFirst(base.started_at, base.startedAt, asRecord(base.time)?.started, base.created_at, base.createdAt));
+  const completedAt = stringValue(pickFirst(base.completed_at, base.completedAt, asRecord(base.time)?.completed, base.updated_at, base.updatedAt));
+  const normalizedInput = pickFirstDefined(input, base.input, base.arguments, base.params, null);
+  const normalizedOutput = pickFirstDefined(output, base.output, base.result, null);
+  const normalizedError = pickFirstDefined(error, base.error, null);
+  const rawProviderPayload = pickFirstDefined(base.raw_provider_payload, base.rawProviderPayload, base.raw, base.providerPayload, base.provider_payload, base);
   const detail = buildToolDetail({ toolName: name, input, output, error, payload: base, fallbackText });
   return {
     ...base,
     timelineType: 'tool_call',
+    tool_call_id: callId,
     toolCallId: callId,
+    turn_id: resolvedTurnId ?? null,
+    turnId: resolvedTurnId ?? base.turnId,
+    name,
     toolName: name,
-    ...(input !== undefined ? { input } : {}),
-    ...(output !== undefined ? { output } : {}),
-    ...(error !== undefined ? { error } : {}),
-    ...(status !== undefined ? { status } : {}),
+    status: normalizedStatus,
+    input: normalizedInput,
+    output: normalizedOutput,
+    error: normalizedError,
+    started_at: startedAt ?? null,
+    startedAt: startedAt,
+    completed_at: completedAt ?? null,
+    completedAt: completedAt,
+    raw_provider_payload: rawProviderPayload,
+    rawProviderPayload,
     toolDetail: detail,
   };
 }

@@ -66,6 +66,38 @@ type KeyService struct {
 func (s *KeyService) EnsureAPIKey() (string, error) { return s.store.EnsureAPIKey() }
 func (s *KeyService) RotateAPIKey() (string, error) { return s.store.RotateAPIKey() }
 func (s *KeyService) CheckAPIKey(key string) bool   { return s.store.CheckAPIKey(key) }
+func (s *KeyService) Authenticate(key string) domain.TokenAuth {
+	return s.store.AuthenticateToken(key)
+}
+func (s *KeyService) DeviceTokens() []domain.DeviceToken { return s.store.DeviceTokens() }
+func (s *KeyService) CreateDeviceToken(name string, scopes []string) (domain.DeviceToken, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "Device token"
+	}
+	scopes = normalizeScopes(scopes)
+	return s.store.CreateDeviceToken(name, scopes)
+}
+func (s *KeyService) RevokeDeviceToken(id string) (domain.DeviceToken, error) {
+	return s.store.RevokeDeviceToken(id)
+}
+
+func normalizeScopes(scopes []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(scopes))
+	for _, scope := range scopes {
+		scope = strings.TrimSpace(scope)
+		if scope == "" || seen[scope] {
+			continue
+		}
+		seen[scope] = true
+		out = append(out, scope)
+	}
+	if len(out) == 0 {
+		out = []string{"read-only"}
+	}
+	return out
+}
 
 type ProjectService struct {
 	store *store.Store
@@ -796,11 +828,20 @@ type TerminalService struct {
 	panes   map[string]*terminalPane
 }
 
+const (
+	terminalOutputFlushDelay = 25 * time.Millisecond
+	terminalOutputFlushBytes = 16 * 1024
+	terminalOutputRingBytes  = 256 * 1024
+)
+
 type terminalPane struct {
-	dto    domain.TerminalPane
-	output bytes.Buffer
-	pty    pty.Pty
-	cmd    *pty.Cmd
+	dto           domain.TerminalPane
+	output        bytes.Buffer
+	outputSeq     int64
+	pendingOutput bytes.Buffer
+	pendingTimer  *time.Timer
+	pty           pty.Pty
+	cmd           *pty.Cmd
 }
 
 func NewTerminalService(st *store.Store, runtime platform.Runtime, hub *events.Hub) *TerminalService {
@@ -905,6 +946,12 @@ func (s *TerminalService) ensureAlive(id string) error {
 	pane.dto.Rows = rows
 	pane.dto.Cols = cols
 	pane.output.Reset()
+	pane.outputSeq = 0
+	pane.pendingOutput.Reset()
+	if pane.pendingTimer != nil {
+		pane.pendingTimer.Stop()
+		pane.pendingTimer = nil
+	}
 	dto := pane.dto
 	_ = s.store.UpsertTerminalPane(dto)
 	s.mu.Unlock()
@@ -1032,14 +1079,66 @@ func (s *TerminalService) emitTerminalOutput(id string, frame []byte) error {
 		return errors.New("terminal pane not found")
 	}
 	pane.output.Write(frame)
-	if pane.output.Len() > 256*1024 {
+	if pane.output.Len() > terminalOutputRingBytes {
 		bytes := pane.output.Bytes()
 		pane.output.Reset()
-		pane.output.Write(bytes[len(bytes)-256*1024:])
+		pane.output.Write(bytes[len(bytes)-terminalOutputRingBytes:])
+	}
+	pane.pendingOutput.Write(frame)
+	var payload map[string]any
+	if pane.pendingOutput.Len() >= terminalOutputFlushBytes {
+		payload = s.drainTerminalOutputLocked(id, pane)
+	} else if pane.pendingTimer == nil {
+		pane.pendingTimer = time.AfterFunc(terminalOutputFlushDelay, func() {
+			s.flushTerminalOutput(id)
+		})
 	}
 	s.mu.Unlock()
-	s.events.Publish("terminalOutput", map[string]any{"paneId": id, "data": base64.StdEncoding.EncodeToString(frame), "encoding": "base64", "timestamp": store.Now()})
+	if payload != nil {
+		s.events.Publish("terminalOutput", payload)
+	}
 	return nil
+}
+
+func (s *TerminalService) flushTerminalOutput(id string) {
+	s.mu.Lock()
+	pane, ok := s.panes[id]
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	payload := s.drainTerminalOutputLocked(id, pane)
+	s.mu.Unlock()
+	if payload != nil {
+		s.events.Publish("terminalOutput", payload)
+	}
+}
+
+func (s *TerminalService) drainTerminalOutputLocked(id string, pane *terminalPane) map[string]any {
+	if pane.pendingTimer != nil {
+		pane.pendingTimer.Stop()
+		pane.pendingTimer = nil
+	}
+	if pane.pendingOutput.Len() == 0 {
+		return nil
+	}
+	frame := append([]byte(nil), pane.pendingOutput.Bytes()...)
+	pane.pendingOutput.Reset()
+	pane.outputSeq++
+	return terminalOutputPayload(id, pane.outputSeq, frame)
+}
+
+func terminalOutputPayload(id string, seq int64, frame []byte) map[string]any {
+	return map[string]any{
+		"paneId":          id,
+		"protocolVersion": 1,
+		"op":              "output",
+		"seq":             seq,
+		"data":            base64.StdEncoding.EncodeToString(frame),
+		"encoding":        "base64",
+		"byteLength":      len(frame),
+		"timestamp":       store.Now(),
+	}
 }
 
 type terminalSession struct {
@@ -1129,7 +1228,23 @@ func (s *TerminalService) Snapshot(id string) (map[string]any, error) {
 	if !ok {
 		return nil, errors.New("terminal pane not found")
 	}
-	return map[string]any{"paneId": id, "data": base64.StdEncoding.EncodeToString(pane.output.Bytes()), "encoding": "base64"}, nil
+	return terminalSnapshotPayload(id, pane.dto, pane.outputSeq, pane.output.Bytes()), nil
+}
+
+func terminalSnapshotPayload(id string, pane domain.TerminalPane, seq int64, data []byte) map[string]any {
+	frame := append([]byte(nil), data...)
+	return map[string]any{
+		"paneId":          id,
+		"protocolVersion": 1,
+		"op":              "snapshot",
+		"seq":             seq,
+		"data":            base64.StdEncoding.EncodeToString(frame),
+		"encoding":        "base64",
+		"byteLength":      len(frame),
+		"rows":            pane.Rows,
+		"cols":            pane.Cols,
+		"timestamp":       store.Now(),
+	}
 }
 
 func (s *TerminalService) Resize(id string, rows, cols uint16) error {
@@ -1160,8 +1275,12 @@ func (s *TerminalService) Close(id string) error {
 	if pane.pty != nil {
 		_ = pane.pty.Close()
 	}
+	payload := s.drainTerminalOutputLocked(id, pane)
 	delete(s.panes, id)
 	s.mu.Unlock()
+	if payload != nil {
+		s.events.Publish("terminalOutput", payload)
+	}
 	_ = s.store.DeleteTerminalPane(id)
 	s.events.Publish("paneOwnershipChanged", map[string]any{"paneId": id, "status": "closed", "timestamp": store.Now()})
 	return nil
@@ -1170,6 +1289,44 @@ func (s *TerminalService) Close(id string) error {
 type ChatService struct {
 	store  *store.Store
 	events *events.Hub
+}
+
+func (s *ChatService) StartScheduledQueue(ctx context.Context) {
+	go func() {
+		_, _ = s.SendDueScheduledMessages(time.Now())
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				_, _ = s.SendDueScheduledMessages(now)
+			}
+		}
+	}()
+}
+
+func (s *ChatService) SendDueScheduledMessages(now time.Time) ([]domain.QueuedMessage, error) {
+	items := s.Queue("")
+	sent := make([]domain.QueuedMessage, 0)
+	var firstErr error
+	for _, item := range items {
+		if item.Status != "scheduled" || !scheduledMessageDue(item.ScheduledAt, now) {
+			continue
+		}
+		result, err := s.SendQueuedMessage(item.ConversationID, item.ID)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if queued, ok := result["queuedMessage"].(domain.QueuedMessage); ok {
+			sent = append(sent, queued)
+		}
+	}
+	return sent, firstErr
 }
 
 func (s *ChatService) ListConversations() []domain.Conversation {
@@ -1184,6 +1341,22 @@ func (s *ChatService) CreateConversation(projectID, title string) (domain.Conver
 
 func (s *ChatService) Messages(conversationID string) []domain.ChatMessage {
 	return s.store.Messages(conversationID)
+}
+
+func (s *ChatService) Turns(conversationID string) []domain.AgentTurn {
+	return s.store.AgentTurns(conversationID)
+}
+
+func (s *ChatService) Timeline(conversationID string, afterSeq int64, limit int) []domain.TimelineEvent {
+	return s.store.Timeline(conversationID, afterSeq, limit)
+}
+
+func (s *ChatService) Permissions(conversationID string) []domain.PermissionRequest {
+	return s.store.Permissions(conversationID)
+}
+
+func (s *ChatService) Queue(conversationID string) []domain.QueuedMessage {
+	return s.store.QueuedMessages(conversationID)
 }
 
 func (s *ChatService) ImportConversation(projectID, title string, messages []domain.ChatMessage) (domain.Conversation, []domain.ChatMessage, error) {
@@ -1215,7 +1388,9 @@ func (s *ChatService) ImportConversation(projectID, title string, messages []dom
 		return domain.Conversation{}, nil, err
 	}
 	for _, message := range saved {
-		s.events.Publish("message.stream", map[string]any{"conversationId": conversation.ID, "message": message, "timestamp": store.Now()})
+		payload := map[string]any{"conversationId": conversation.ID, "message": message, "timestamp": store.Now()}
+		s.appendTimeline("message.stream", conversation.ID, message.TurnID, payload)
+		s.events.Publish("message.stream", payload)
 	}
 	return conversation, saved, nil
 }
@@ -1250,12 +1425,27 @@ func (s *ChatService) Send(conversationID, content, source string, payload map[s
 		return nil, err
 	}
 	user = messages[0]
-	s.events.Publish("message.stream", map[string]any{"conversationId": conversationID, "message": user, "timestamp": store.Now()})
+	if err := s.store.UpsertAgentTurn(domain.AgentTurn{
+		ID:             turnID,
+		ConversationID: conversationID,
+		UserMessageID:  user.ID,
+		Source:         source,
+		Status:         "requested",
+		RequestedAt:    now,
+		Payload:        payload,
+	}); err != nil {
+		return nil, err
+	}
+	messagePayload := map[string]any{"conversationId": conversationID, "message": user, "timestamp": store.Now()}
+	s.appendTimeline("message.stream", conversationID, turnID, messagePayload)
+	s.events.Publish("message.stream", messagePayload)
 	eventPayload := map[string]any{"conversationId": conversationID, "turnId": turnID, "message": user, "source": source, "timestamp": store.Now()}
 	if agentContent != "" {
 		eventPayload["agentContent"] = agentContent
 	}
+	s.appendTimeline("turn.requested", conversationID, turnID, eventPayload)
 	s.events.Publish("turn.requested", eventPayload)
+	s.markAgentPendingTurn(conversationID, turnID)
 	return map[string]any{"messages": messages}, nil
 }
 
@@ -1287,7 +1477,12 @@ func (s *ChatService) AddAgentMessage(conversationID string, message domain.Chat
 		return domain.ChatMessage{}, err
 	}
 	message = messages[0]
-	s.events.Publish("message.stream", map[string]any{"conversationId": conversationID, "message": message, "timestamp": store.Now()})
+	payload := map[string]any{"conversationId": conversationID, "message": message, "timestamp": store.Now()}
+	s.appendTimeline("message.stream", conversationID, message.TurnID, payload)
+	s.events.Publish("message.stream", payload)
+	if isInteractiveRequestKind(message.Kind) {
+		_, _ = s.RequestPermission(conversationID, permissionRequestFromMessage(message))
+	}
 	return message, nil
 }
 
@@ -1310,7 +1505,9 @@ func (s *ChatService) AppendMessageDelta(conversationID, messageID, delta, statu
 	if err != nil {
 		return domain.ChatMessage{}, err
 	}
-	s.events.Publish("message.delta", map[string]any{"conversationId": conversationID, "messageId": messageID, "delta": delta, "status": message.Status, "message": message, "timestamp": store.Now()})
+	eventPayload := map[string]any{"conversationId": conversationID, "messageId": messageID, "delta": delta, "status": message.Status, "message": message, "timestamp": store.Now()}
+	s.appendTimeline("message.delta", conversationID, message.TurnID, eventPayload)
+	s.events.Publish("message.delta", eventPayload)
 	return message, nil
 }
 
@@ -1332,7 +1529,9 @@ func (s *ChatService) UpdateMessageStatus(conversationID, messageID, status stri
 	if err != nil {
 		return domain.ChatMessage{}, err
 	}
-	s.events.Publish("message.status", map[string]any{"conversationId": conversationID, "messageId": messageID, "status": message.Status, "message": message, "timestamp": store.Now()})
+	eventPayload := map[string]any{"conversationId": conversationID, "messageId": messageID, "status": message.Status, "message": message, "timestamp": store.Now()}
+	s.appendTimeline("message.status", conversationID, message.TurnID, eventPayload)
+	s.events.Publish("message.status", eventPayload)
 	return message, nil
 }
 
@@ -1343,14 +1542,535 @@ func (s *ChatService) CompleteTurn(conversationID, turnID, status string) error 
 	if status == "" {
 		status = "completed"
 	}
-	s.events.Publish("turn.completed", map[string]any{"conversationId": conversationID, "turnId": turnID, "status": status, "timestamp": store.Now()})
+	now := store.Now()
+	var updated domain.AgentTurn
+	turn, err := s.store.UpdateAgentTurn(conversationID, turnID, func(turn *domain.AgentTurn) error {
+		turn.Status = status
+		switch status {
+		case "failed", "error":
+			turn.FailedAt = now
+			if turn.Status == "error" {
+				turn.Status = "failed"
+			}
+		case "cancelled", "canceled":
+			turn.CancelledAt = now
+			if turn.Status == "canceled" {
+				turn.Status = "cancelled"
+			}
+		default:
+			turn.CompletedAt = now
+			turn.Status = "completed"
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	updated = turn
+	eventKind := "turn.completed"
+	switch updated.Status {
+	case "failed":
+		eventKind = "turn.failed"
+	case "cancelled":
+		eventKind = "turn.cancelled"
+	}
+	payload := map[string]any{"conversationId": conversationID, "turnId": turnID, "status": updated.Status, "turn": updated, "timestamp": now}
+	s.appendTimeline(eventKind, conversationID, turnID, payload)
+	s.events.Publish(eventKind, payload)
 	return nil
+}
+
+func (s *ChatService) RetryTurn(conversationID, turnID, source string) (map[string]any, error) {
+	turn, ok := s.store.AgentTurn(conversationID, turnID)
+	if !ok {
+		return nil, errors.New("agent turn not found")
+	}
+	if !isRetryableTurnStatus(turn.Status) {
+		return nil, errors.New("agent turn is not retryable")
+	}
+	user, ok := s.store.Message(conversationID, turn.UserMessageID)
+	if !ok {
+		for _, message := range s.store.Messages(conversationID) {
+			if message.TurnID == turnID && message.Role == "user" {
+				user = message
+				ok = true
+				break
+			}
+		}
+	}
+	if !ok {
+		return nil, errors.New("original user message not found")
+	}
+	now := store.Now()
+	payload := copyMap(user.Payload)
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	payload["retryOfTurnId"] = turnID
+	payload["retryRequestedAt"] = now
+	if source = strings.TrimSpace(source); source == "" {
+		source = firstNonEmpty(user.Source, turn.Source, "web")
+	}
+	queued, err := s.EnqueueMessage(conversationID, user.Content, source, "", payload)
+	if err != nil {
+		return nil, err
+	}
+	result, err := s.SendQueuedMessage(conversationID, queued.ID)
+	if err != nil {
+		return nil, err
+	}
+	messages, _ := result["messages"].([]domain.ChatMessage)
+	retryTurnID := ""
+	if len(messages) > 0 {
+		retryTurnID = messages[0].TurnID
+	}
+	updated, err := s.store.UpdateAgentTurn(conversationID, turnID, func(turn *domain.AgentTurn) error {
+		if turn.Payload == nil {
+			turn.Payload = map[string]any{}
+		}
+		turn.Payload["retriedAt"] = now
+		if retryTurnID != "" {
+			turn.Payload["retryTurnId"] = retryTurnID
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	retryPayload := map[string]any{"conversationId": conversationID, "turnId": turnID, "retryTurnId": retryTurnID, "turn": updated, "timestamp": now}
+	s.appendTimeline("turn.retried", conversationID, turnID, retryPayload)
+	s.events.Publish("turn.retried", retryPayload)
+	result["sourceTurn"] = updated
+	return result, nil
+}
+
+func (s *ChatService) RejectTurn(conversationID, turnID, consumerID, reason string) (domain.AgentTurn, error) {
+	if _, ok := s.store.Conversation(conversationID); !ok {
+		return domain.AgentTurn{}, errors.New("conversation not found")
+	}
+	now := store.Now()
+	turn, err := s.store.UpdateAgentTurn(conversationID, turnID, func(turn *domain.AgentTurn) error {
+		turn.Status = "rejected"
+		if strings.TrimSpace(consumerID) != "" {
+			turn.ConsumerID = consumerID
+		}
+		turn.FailedAt = now
+		turn.Error = strings.TrimSpace(reason)
+		return nil
+	})
+	if err != nil {
+		return domain.AgentTurn{}, err
+	}
+	payload := map[string]any{"conversationId": conversationID, "turnId": turnID, "turn": turn, "consumerId": consumerID, "reason": reason, "timestamp": now}
+	s.appendTimeline("turn.rejected", conversationID, turnID, payload)
+	s.events.Publish("turn.rejected", payload)
+	return turn, nil
+}
+
+func (s *ChatService) RequestPermission(conversationID string, request domain.PermissionRequest) (domain.PermissionRequest, error) {
+	if _, ok := s.store.Conversation(conversationID); !ok {
+		return domain.PermissionRequest{}, errors.New("conversation not found")
+	}
+	now := store.Now()
+	if request.ID == "" {
+		request.ID = store.ID()
+	}
+	request.ConversationID = conversationID
+	if request.Status == "" {
+		request.Status = "pending"
+	}
+	if request.CreatedAt == "" {
+		request.CreatedAt = now
+	}
+	if len(request.Choices) == 0 {
+		request.Choices = []string{"allow", "deny"}
+	}
+	if request.DefaultChoice == "" {
+		request.DefaultChoice = request.Choices[len(request.Choices)-1]
+	}
+	if err := s.store.UpsertPermission(request); err != nil {
+		return domain.PermissionRequest{}, err
+	}
+	payload := map[string]any{"conversationId": conversationID, "permission": request, "timestamp": now}
+	s.appendTimeline("permission.requested", conversationID, request.TurnID, payload)
+	s.events.Publish("permission.requested", payload)
+	s.markAgentBlockedOnPermission(conversationID, request.TurnID, request.ID)
+	return request, nil
+}
+
+func (s *ChatService) RespondPermission(conversationID, permissionID, response, responder string) (domain.PermissionRequest, error) {
+	now := store.Now()
+	request, err := s.store.UpdatePermission(conversationID, permissionID, func(request *domain.PermissionRequest) error {
+		if request.Status != "pending" {
+			return errors.New("permission request is not pending")
+		}
+		if strings.TrimSpace(response) == "" {
+			return errors.New("permission response is required")
+		}
+		request.Response = response
+		request.Responder = firstNonEmpty(responder, "web")
+		request.Status = "responded"
+		request.RespondedAt = now
+		return nil
+	})
+	if err != nil {
+		return domain.PermissionRequest{}, err
+	}
+	payload := map[string]any{"conversationId": conversationID, "permission": request, "timestamp": now}
+	s.appendTimeline("permission.responded", conversationID, request.TurnID, payload)
+	s.events.Publish("permission.responded", payload)
+	s.markAgentPermissionResolved(conversationID, request.TurnID, request.ID)
+	return request, nil
+}
+
+func (s *ChatService) markAgentPendingTurn(conversationID, turnID string) {
+	session, ok := s.store.AgentSessionByConversation(conversationID)
+	if !ok {
+		return
+	}
+	current := normalizeAgentLifecycleStatusValue(session.Status)
+	if session.LockOwner != nil || current == agentStatusRunning || current == agentStatusBlockedOnPermission || current == agentStatusCancelling || current == agentStatusClosed {
+		return
+	}
+	_, _, _ = updateAgentLifecycleStatus(s.store, s.events, session.ID, agentStatusPendingTurn, "turn requested", func(session *domain.AgentSession) {
+		if turnID != "" {
+			session.TurnID = &turnID
+		}
+	})
+}
+
+func (s *ChatService) markAgentBlockedOnPermission(conversationID, turnID, permissionID string) {
+	session, ok := s.store.AgentSessionByConversation(conversationID)
+	if !ok {
+		return
+	}
+	current := normalizeAgentLifecycleStatusValue(session.Status)
+	if current == agentStatusClosed || current == agentStatusError {
+		return
+	}
+	_, _, _ = updateAgentLifecycleStatus(s.store, s.events, session.ID, agentStatusBlockedOnPermission, "permission requested", func(session *domain.AgentSession) {
+		if turnID != "" {
+			session.TurnID = &turnID
+		}
+		if session.StatusReason == "" && permissionID != "" {
+			session.StatusReason = permissionID
+		}
+	})
+}
+
+func (s *ChatService) markAgentPermissionResolved(conversationID, turnID, permissionID string) {
+	session, ok := s.store.AgentSessionByConversation(conversationID)
+	if !ok || normalizeAgentLifecycleStatusValue(session.Status) != agentStatusBlockedOnPermission {
+		return
+	}
+	for _, item := range s.store.Permissions(conversationID) {
+		if item.ID == permissionID {
+			continue
+		}
+		if item.Status == "pending" && (turnID == "" || item.TurnID == "" || item.TurnID == turnID) {
+			return
+		}
+	}
+	nextStatus := agentStatusIdle
+	if session.LockOwner != nil {
+		nextStatus = agentStatusRunning
+	}
+	_, _, _ = updateAgentLifecycleStatus(s.store, s.events, session.ID, nextStatus, "permission resolved", nil)
+}
+
+func (s *ChatService) EnqueueMessage(conversationID, content, source, scheduledAt string, payload map[string]any) (domain.QueuedMessage, error) {
+	if _, ok := s.store.Conversation(conversationID); !ok {
+		return domain.QueuedMessage{}, errors.New("conversation not found")
+	}
+	now := store.Now()
+	status := "queued"
+	if strings.TrimSpace(scheduledAt) != "" {
+		status = "scheduled"
+	}
+	message := domain.QueuedMessage{
+		ID:             store.ID(),
+		ConversationID: conversationID,
+		Content:        content,
+		Source:         firstNonEmpty(source, "web"),
+		Status:         status,
+		ScheduledAt:    scheduledAt,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		Payload:        payload,
+	}
+	if err := s.store.UpsertQueuedMessage(message); err != nil {
+		return domain.QueuedMessage{}, err
+	}
+	payloadEvent := map[string]any{"conversationId": conversationID, "queuedMessage": message, "timestamp": now}
+	s.appendTimeline("queue.created", conversationID, "", payloadEvent)
+	s.events.Publish("queue.created", payloadEvent)
+	return message, nil
+}
+
+func (s *ChatService) UpdateQueuedMessage(conversationID, messageID, content, scheduledAt string, payload map[string]any) (domain.QueuedMessage, error) {
+	now := store.Now()
+	message, err := s.store.UpdateQueuedMessage(conversationID, messageID, func(message *domain.QueuedMessage) error {
+		if message.Status != "queued" && message.Status != "scheduled" {
+			return errors.New("queued message can no longer be edited")
+		}
+		if content != "" {
+			message.Content = content
+		}
+		message.ScheduledAt = scheduledAt
+		if scheduledAt != "" {
+			message.Status = "scheduled"
+		} else {
+			message.Status = "queued"
+		}
+		if payload != nil {
+			message.Payload = payload
+		}
+		message.UpdatedAt = now
+		return nil
+	})
+	if err != nil {
+		return domain.QueuedMessage{}, err
+	}
+	payloadEvent := map[string]any{"conversationId": conversationID, "queuedMessage": message, "timestamp": now}
+	s.appendTimeline("queue.updated", conversationID, message.TurnID, payloadEvent)
+	s.events.Publish("queue.updated", payloadEvent)
+	return message, nil
+}
+
+func (s *ChatService) CancelQueuedMessage(conversationID, messageID string) (domain.QueuedMessage, error) {
+	now := store.Now()
+	message, err := s.store.UpdateQueuedMessage(conversationID, messageID, func(message *domain.QueuedMessage) error {
+		if message.Status == "consumed" {
+			return errors.New("queued message was already consumed")
+		}
+		message.Status = "cancelled"
+		message.UpdatedAt = now
+		return nil
+	})
+	if err != nil {
+		return domain.QueuedMessage{}, err
+	}
+	payload := map[string]any{"conversationId": conversationID, "queuedMessage": message, "timestamp": now}
+	s.appendTimeline("queue.cancelled", conversationID, message.TurnID, payload)
+	s.events.Publish("queue.cancelled", payload)
+	return message, nil
+}
+
+func (s *ChatService) SendQueuedMessage(conversationID, messageID string) (map[string]any, error) {
+	queued, ok := s.store.QueuedMessage(conversationID, messageID)
+	if !ok {
+		return nil, errors.New("queued message not found")
+	}
+	if queued.Status != "queued" && queued.Status != "scheduled" {
+		return nil, errors.New("queued message can no longer be sent")
+	}
+	result, err := s.Send(conversationID, queued.Content, queued.Source, queued.Payload)
+	if err != nil {
+		return nil, err
+	}
+	messages := result["messages"].([]domain.ChatMessage)
+	turnID := ""
+	if len(messages) > 0 {
+		turnID = messages[0].TurnID
+	}
+	now := store.Now()
+	updated, err := s.store.UpdateQueuedMessage(conversationID, messageID, func(message *domain.QueuedMessage) error {
+		message.Status = "consumed"
+		message.ConsumedAt = now
+		message.UpdatedAt = now
+		message.TurnID = turnID
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	payload := map[string]any{"conversationId": conversationID, "queuedMessage": updated, "turnId": turnID, "timestamp": now}
+	s.appendTimeline("queue.consumed", conversationID, turnID, payload)
+	s.events.Publish("queue.consumed", payload)
+	result["queuedMessage"] = updated
+	return result, nil
+}
+
+func scheduledMessageDue(value string, now time.Time) bool {
+	dueAt, ok := parseScheduledAt(value, now.Location())
+	return ok && !dueAt.After(now)
+}
+
+func parseScheduledAt(value string, location *time.Location) (time.Time, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed, true
+		}
+	}
+	if location == nil {
+		location = time.Local
+	}
+	for _, layout := range []string{"2006-01-02T15:04", "2006-01-02 15:04"} {
+		if parsed, err := time.ParseInLocation(layout, value, location); err == nil {
+			return parsed, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func (s *ChatService) appendTimeline(kind, conversationID, turnID string, payload map[string]any) {
+	_, _ = s.store.AddTimelineEvent(domain.TimelineEvent{
+		ConversationID: conversationID,
+		TurnID:         turnID,
+		Kind:           kind,
+		Payload:        payload,
+		CreatedAt:      store.Now(),
+	})
+}
+
+func permissionRequestFromMessage(message domain.ChatMessage) domain.PermissionRequest {
+	payload := copyMap(message.Payload)
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	interactionType := interactiveRequestType(message.Kind, payload)
+	if interactionType != "" {
+		if strings.TrimSpace(stringFromAny(payload["interactionType"])) == "" {
+			payload["interactionType"] = interactionType
+		}
+		if strings.TrimSpace(stringFromAny(payload["timelineType"])) == "" {
+			payload["timelineType"] = "interactive_request"
+		}
+	}
+	id := stringFromAny(firstAny(payload["permissionId"], payload["permission_id"], payload["id"]))
+	if id == "" {
+		id = message.ID
+	}
+	action := stringFromAny(firstAny(payload["action"], payload["question"], payload["prompt"], payload["title"], payload["message"], message.Content))
+	choices := stringSliceFromAny(firstAny(payload["choices"], payload["actions"]))
+	defaultChoice := stringFromAny(firstAny(payload["defaultChoice"], payload["default_choice"]))
+	if len(choices) == 0 {
+		switch interactionType {
+		case "ask_user":
+			choices = []string{"respond", "cancel"}
+		case "input_form":
+			choices = []string{"submit", "cancel"}
+		}
+	}
+	if defaultChoice == "" && len(choices) > 0 {
+		defaultChoice = choices[len(choices)-1]
+	}
+	return domain.PermissionRequest{
+		ID:            id,
+		TurnID:        message.TurnID,
+		ToolName:      stringFromAny(firstAny(payload["toolName"], payload["tool_name"], payload["name"], interactionType)),
+		Action:        action,
+		Resources:     stringSliceFromAny(firstAny(payload["resources"], payload["resource"])),
+		Risk:          stringFromAny(payload["risk"]),
+		Choices:       choices,
+		DefaultChoice: defaultChoice,
+		ExpiresAt:     stringFromAny(firstAny(payload["expiresAt"], payload["expires_at"])),
+		Payload:       payload,
+	}
+}
+
+func isInteractiveRequestKind(kind string) bool {
+	switch normalizeInteractionKind(kind) {
+	case "permission", "permissions", "permission_request", "permission_requested", "approval", "approval_request", "approval_requested", "tool_permission", "tool_permission_request", "ask_user", "askuser", "user_question", "question", "input_form", "inputform", "form_request", "input_requested":
+		return true
+	default:
+		return false
+	}
+}
+
+func interactiveRequestType(kind string, payload map[string]any) string {
+	if payload != nil {
+		if value := normalizeInteractionKind(stringFromAny(firstAny(payload["interactionType"], payload["interaction_type"], payload["requestType"], payload["request_type"]))); value != "" {
+			switch value {
+			case "ask_user", "askuser", "user_question", "question":
+				return "ask_user"
+			case "input_form", "inputform", "form_request", "input_requested":
+				return "input_form"
+			case "permission", "permissions", "permission_request", "permission_requested", "approval", "approval_request", "approval_requested", "tool_permission", "tool_permission_request":
+				return "permission"
+			}
+		}
+	}
+	switch normalizeInteractionKind(kind) {
+	case "ask_user", "askuser", "user_question", "question":
+		return "ask_user"
+	case "input_form", "inputform", "form_request", "input_requested":
+		return "input_form"
+	case "permission", "permissions", "permission_request", "permission_requested", "approval", "approval_request", "approval_requested", "tool_permission", "tool_permission_request":
+		return "permission"
+	default:
+		return ""
+	}
+}
+
+func normalizeInteractionKind(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	value = strings.NewReplacer(".", "_", "-", "_", " ", "_", "/", "_").Replace(value)
+	return value
+}
+
+func stringFromAny(value any) string {
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case fmt.Stringer:
+		return strings.TrimSpace(v.String())
+	default:
+		if value == nil {
+			return ""
+		}
+		return strings.TrimSpace(fmt.Sprint(value))
+	}
+}
+
+func stringSliceFromAny(value any) []string {
+	switch v := value.(type) {
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if trimmed := stringFromAny(item); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil
+		}
+		return []string{strings.TrimSpace(v)}
+	default:
+		return nil
+	}
 }
 
 type AgentService struct {
 	store  *store.Store
 	events *events.Hub
 }
+
+const (
+	agentStatusUnbound             = "unbound"
+	agentStatusInitializing        = "initializing"
+	agentStatusIdle                = "idle"
+	agentStatusPendingTurn         = "pending_turn"
+	agentStatusRunning             = "running"
+	agentStatusBlockedOnPermission = "blocked_on_permission"
+	agentStatusCancelling          = "cancelling"
+	agentStatusError               = "error"
+	agentStatusClosed              = "closed"
+)
 
 func (s *AgentService) History(projectID string) []domain.AgentHistoryItem {
 	projectPath := ""
@@ -1398,8 +2118,10 @@ func (s *AgentService) Bind(conversationID, paneID, agentType string) (domain.Ag
 	if existing, ok := s.store.AgentSessionByConversation(conversationID); ok {
 		existing.PaneID = optional(paneID)
 		existing.AgentType = agentType
-		if existing.Status == "" {
-			existing.Status = "idle"
+		existing.Status = normalizeAgentLifecycleStatusValue(existing.Status)
+		if existing.Status == "" || existing.Status == agentStatusUnbound || existing.Status == agentStatusClosed {
+			existing.Status = agentStatusIdle
+			existing.StatusReason = ""
 		}
 		existing.UpdatedAt = now
 		if err := s.store.UpsertAgentSession(existing); err != nil {
@@ -1413,7 +2135,7 @@ func (s *AgentService) Bind(conversationID, paneID, agentType string) (domain.Ag
 		ConversationID: conversationID,
 		PaneID:         optional(paneID),
 		AgentType:      agentType,
-		Status:         "idle",
+		Status:         agentStatusIdle,
 		LockVersion:    0,
 		CreatedAt:      now,
 		UpdatedAt:      now,
@@ -1425,7 +2147,17 @@ func (s *AgentService) Bind(conversationID, paneID, agentType string) (domain.Ag
 	return session, nil
 }
 
-func (s *AgentService) Update(id, paneID, agentType, status string) (domain.AgentSession, error) {
+func (s *AgentService) Update(id, paneID, agentType, status, statusReason, providerSessionID string) (domain.AgentSession, error) {
+	normalizedStatus := ""
+	var statusErr error
+	if strings.TrimSpace(status) != "" {
+		normalizedStatus, statusErr = normalizeAgentLifecycleStatus(status)
+		if statusErr != nil {
+			return domain.AgentSession{}, statusErr
+		}
+	}
+	previousStatus := ""
+	statusChanged := false
 	session, err := s.store.UpdateAgentSession(id, func(session *domain.AgentSession) error {
 		if paneID != "" {
 			session.PaneID = optional(paneID)
@@ -1433,8 +2165,20 @@ func (s *AgentService) Update(id, paneID, agentType, status string) (domain.Agen
 		if agentType != "" {
 			session.AgentType = agentType
 		}
-		if status != "" {
-			session.Status = status
+		if normalizedStatus != "" {
+			previousStatus = normalizeAgentLifecycleStatusValue(session.Status)
+			session.Status = normalizedStatus
+			session.StatusReason = strings.TrimSpace(statusReason)
+			statusChanged = previousStatus != normalizedStatus
+			if normalizedStatus == agentStatusClosed {
+				session.LockOwner = nil
+				session.TurnID = nil
+			}
+		} else if strings.TrimSpace(statusReason) != "" {
+			session.StatusReason = strings.TrimSpace(statusReason)
+		}
+		if strings.TrimSpace(providerSessionID) != "" {
+			session.ProviderSessionID = strings.TrimSpace(providerSessionID)
 		}
 		session.UpdatedAt = store.Now()
 		return nil
@@ -1443,13 +2187,20 @@ func (s *AgentService) Update(id, paneID, agentType, status string) (domain.Agen
 		return domain.AgentSession{}, err
 	}
 	s.publishSession("agent.session.updated", session)
+	if statusChanged {
+		publishAgentLifecycleChange(s.store, s.events, session, previousStatus, session.StatusReason)
+	}
 	return session, nil
 }
 
-func (s *AgentService) AcquireLock(id, owner, turnID string, expectedVersion *int64) (domain.AgentSession, error) {
+func (s *AgentService) AcquireLock(id, owner, turnID string, expectedVersion *int64, providerSessionID string) (domain.AgentSession, error) {
 	if strings.TrimSpace(owner) == "" {
 		return domain.AgentSession{}, errors.New("lock owner is required")
 	}
+	now := store.Now()
+	previousStatus := ""
+	statusChanged := false
+	providerSessionID = strings.TrimSpace(providerSessionID)
 	session, err := s.store.UpdateAgentSession(id, func(session *domain.AgentSession) error {
 		if expectedVersion != nil && session.LockVersion != *expectedVersion {
 			return errors.New("lock version mismatch")
@@ -1457,33 +2208,84 @@ func (s *AgentService) AcquireLock(id, owner, turnID string, expectedVersion *in
 		if session.LockOwner != nil && *session.LockOwner != owner {
 			return errors.New("agent session is locked")
 		}
+		previousStatus = normalizeAgentLifecycleStatusValue(session.Status)
+		if previousStatus == agentStatusClosed {
+			return errors.New("agent session is closed")
+		}
 		session.LockOwner = &owner
 		if turnID != "" {
 			session.TurnID = &turnID
 		}
-		session.Status = "running"
+		if providerSessionID != "" {
+			session.ProviderSessionID = providerSessionID
+		}
+		session.Status = agentStatusRunning
+		session.StatusReason = ""
+		statusChanged = previousStatus != session.Status
 		session.LockVersion++
-		session.UpdatedAt = store.Now()
+		session.UpdatedAt = now
 		return nil
 	})
 	if err != nil {
 		return domain.AgentSession{}, err
 	}
+	if turnID != "" {
+		turn, turnErr := s.store.UpdateAgentTurn(session.ConversationID, turnID, func(turn *domain.AgentTurn) error {
+			turn.Status = "running"
+			turn.ConsumerID = id
+			if turn.AttemptID == "" {
+				turn.AttemptID = store.ID()
+			}
+			if turn.ConsumedAt == "" {
+				turn.ConsumedAt = now
+			}
+			if turn.AcceptedAt == "" {
+				turn.AcceptedAt = now
+			}
+			if turn.InvokedAt == "" {
+				turn.InvokedAt = now
+			}
+			if strings.TrimSpace(providerSessionID) != "" {
+				turn.ProviderSessionID = providerSessionID
+			}
+			return nil
+		})
+		if turnErr == nil {
+			payload := map[string]any{"conversationId": session.ConversationID, "turnId": turnID, "turn": turn, "session": session, "timestamp": now}
+			appendTimelineForStore(s.store, "turn.accepted", session.ConversationID, turnID, payload)
+			s.events.Publish("turn.accepted", payload)
+			appendTimelineForStore(s.store, "turn.started", session.ConversationID, turnID, payload)
+			s.events.Publish("turn.started", payload)
+		}
+	}
 	s.publishSession("agent.lock.changed", session)
+	if statusChanged {
+		publishAgentLifecycleChange(s.store, s.events, session, previousStatus, "lock acquired")
+	}
 	return session, nil
 }
 
 func (s *AgentService) ReleaseLock(id, owner, status string) (domain.AgentSession, error) {
+	normalizedStatus := agentStatusIdle
+	var statusErr error
+	if strings.TrimSpace(status) != "" {
+		normalizedStatus, statusErr = normalizeAgentLifecycleStatus(status)
+		if statusErr != nil {
+			return domain.AgentSession{}, statusErr
+		}
+	}
+	previousStatus := ""
+	statusChanged := false
 	session, err := s.store.UpdateAgentSession(id, func(session *domain.AgentSession) error {
 		if owner != "" && session.LockOwner != nil && *session.LockOwner != owner {
 			return errors.New("agent session is locked by another owner")
 		}
+		previousStatus = normalizeAgentLifecycleStatusValue(session.Status)
 		session.LockOwner = nil
 		session.TurnID = nil
-		if status == "" {
-			status = "idle"
-		}
-		session.Status = status
+		session.Status = normalizedStatus
+		session.StatusReason = ""
+		statusChanged = previousStatus != session.Status
 		session.LockVersion++
 		session.UpdatedAt = store.Now()
 		return nil
@@ -1492,25 +2294,150 @@ func (s *AgentService) ReleaseLock(id, owner, status string) (domain.AgentSessio
 		return domain.AgentSession{}, err
 	}
 	s.publishSession("agent.lock.changed", session)
+	if statusChanged {
+		publishAgentLifecycleChange(s.store, s.events, session, previousStatus, "lock released")
+	}
 	return session, nil
 }
 
 func (s *AgentService) Cancel(id, owner string) (domain.AgentSession, error) {
+	now := store.Now()
+	previousStatus := ""
+	statusChanged := false
 	session, err := s.store.UpdateAgentSession(id, func(session *domain.AgentSession) error {
-		session.Status = "cancelling"
+		previousStatus = normalizeAgentLifecycleStatusValue(session.Status)
+		session.Status = agentStatusCancelling
+		session.StatusReason = firstNonEmpty(strings.TrimSpace(owner), "cancel requested")
+		statusChanged = previousStatus != session.Status
 		session.LockVersion++
-		session.UpdatedAt = store.Now()
+		session.UpdatedAt = now
 		return nil
 	})
 	if err != nil {
 		return domain.AgentSession{}, err
 	}
+	if session.TurnID != nil {
+		turnID := *session.TurnID
+		turn, turnErr := s.store.UpdateAgentTurn(session.ConversationID, turnID, func(turn *domain.AgentTurn) error {
+			turn.Status = "cancelling"
+			return nil
+		})
+		if turnErr == nil {
+			payload := map[string]any{"conversationId": session.ConversationID, "turnId": turnID, "turn": turn, "session": session, "requestedBy": owner, "timestamp": now}
+			appendTimelineForStore(s.store, "turn.cancelling", session.ConversationID, turnID, payload)
+			s.events.Publish("turn.cancelling", payload)
+		}
+	}
 	s.publishSession("agent.cancel.requested", session)
+	if statusChanged {
+		publishAgentLifecycleChange(s.store, s.events, session, previousStatus, "cancel requested")
+	}
 	return session, nil
 }
 
 func (s *AgentService) publishSession(event string, session domain.AgentSession) {
-	s.events.Publish(event, map[string]any{"conversationId": session.ConversationID, "session": session, "timestamp": store.Now()})
+	payload := map[string]any{"conversationId": session.ConversationID, "session": session, "timestamp": store.Now()}
+	turnID := ""
+	if session.TurnID != nil {
+		turnID = *session.TurnID
+	}
+	appendTimelineForStore(s.store, event, session.ConversationID, turnID, payload)
+	s.events.Publish(event, payload)
+}
+
+func updateAgentLifecycleStatus(st *store.Store, hub *events.Hub, id, status, reason string, mutate func(*domain.AgentSession)) (domain.AgentSession, bool, error) {
+	normalizedStatus, err := normalizeAgentLifecycleStatus(status)
+	if err != nil {
+		return domain.AgentSession{}, false, err
+	}
+	previousStatus := ""
+	statusChanged := false
+	session, err := st.UpdateAgentSession(id, func(session *domain.AgentSession) error {
+		previousStatus = normalizeAgentLifecycleStatusValue(session.Status)
+		if mutate != nil {
+			mutate(session)
+		}
+		session.Status = normalizedStatus
+		session.StatusReason = strings.TrimSpace(reason)
+		if normalizedStatus == agentStatusClosed {
+			session.LockOwner = nil
+			session.TurnID = nil
+		}
+		statusChanged = previousStatus != normalizedStatus
+		session.UpdatedAt = store.Now()
+		return nil
+	})
+	if err != nil {
+		return domain.AgentSession{}, false, err
+	}
+	payload := map[string]any{"conversationId": session.ConversationID, "session": session, "timestamp": store.Now()}
+	turnID := ""
+	if session.TurnID != nil {
+		turnID = *session.TurnID
+	}
+	appendTimelineForStore(st, "agent.session.updated", session.ConversationID, turnID, payload)
+	hub.Publish("agent.session.updated", payload)
+	if statusChanged {
+		publishAgentLifecycleChange(st, hub, session, previousStatus, reason)
+	}
+	return session, statusChanged, nil
+}
+
+func publishAgentLifecycleChange(st *store.Store, hub *events.Hub, session domain.AgentSession, previousStatus, reason string) {
+	payload := map[string]any{
+		"conversationId": session.ConversationID,
+		"session":        session,
+		"previousStatus": previousStatus,
+		"status":         session.Status,
+		"statusReason":   strings.TrimSpace(reason),
+		"timestamp":      store.Now(),
+	}
+	if session.ProviderSessionID != "" {
+		payload["providerSessionId"] = session.ProviderSessionID
+	}
+	turnID := ""
+	if session.TurnID != nil {
+		turnID = *session.TurnID
+	}
+	appendTimelineForStore(st, "agent.lifecycle.changed", session.ConversationID, turnID, payload)
+	hub.Publish("agent.lifecycle.changed", payload)
+}
+
+func normalizeAgentLifecycleStatus(status string) (string, error) {
+	normalized := normalizeAgentLifecycleStatusValue(status)
+	switch normalized {
+	case agentStatusUnbound, agentStatusInitializing, agentStatusIdle, agentStatusPendingTurn, agentStatusRunning, agentStatusBlockedOnPermission, agentStatusCancelling, agentStatusError, agentStatusClosed:
+		return normalized, nil
+	default:
+		return "", fmt.Errorf("unsupported agent lifecycle status %q", status)
+	}
+}
+
+func normalizeAgentLifecycleStatusValue(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "", "ready":
+		return agentStatusIdle
+	case "pending", "queued":
+		return agentStatusPendingTurn
+	case "blocked", "permission", "waiting_permission", "waiting_for_permission":
+		return agentStatusBlockedOnPermission
+	case "canceled", "cancelled":
+		return agentStatusCancelling
+	case "failed":
+		return agentStatusError
+	default:
+		return strings.ToLower(strings.TrimSpace(status))
+	}
+}
+
+func appendTimelineForStore(st *store.Store, kind, conversationID, turnID string, payload map[string]any) {
+	_, _ = st.AddTimelineEvent(domain.TimelineEvent{
+		ConversationID: conversationID,
+		TurnID:         turnID,
+		Kind:           kind,
+		Payload:        payload,
+		CreatedAt:      store.Now(),
+	})
 }
 
 func scanAgentHistory(projectPath string) []domain.AgentHistoryItem {
@@ -2331,6 +3258,26 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func isRetryableTurnStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "failed", "error", "cancelled", "canceled", "rejected":
+		return true
+	default:
+		return false
+	}
+}
+
+func copyMap(value map[string]any) map[string]any {
+	if value == nil {
+		return nil
+	}
+	out := make(map[string]any, len(value))
+	for key, item := range value {
+		out[key] = item
+	}
+	return out
 }
 
 func slash(path string) string {

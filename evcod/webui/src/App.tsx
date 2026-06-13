@@ -12,7 +12,7 @@ import { ConversationView } from './components/ConversationView';
 import { RightPanel } from './components/RightPanel';
 import { SettingsPage } from './components/SettingsPage';
 import { HostWorkspace } from './components/HostWorkspace';
-import type { Conversation, GitFileStatus, Project, RpcEvent, TerminalPane, Worktree, WorkspaceTab } from './types';
+import type { Conversation, GitFileStatus, Project, RpcEvent, TerminalPane, TimelineEvent, Worktree, WorkspaceTab } from './types';
 
 type Health = 'idle' | 'ok' | 'warn' | 'error';
 
@@ -27,6 +27,32 @@ function isWorkspaceDiffTab(tab?: WorkspaceTab): tab is WorkspaceTab {
 const FileEditorWorkspace = lazy(() =>
   import('./components/FileEditorWorkspace').then((module) => ({ default: module.FileEditorWorkspace })),
 );
+
+const BINARY_TERMINAL_MAGIC = new TextEncoder().encode('EVCODT1\n');
+
+function decodeBinaryRpcEvent(data: ArrayBuffer): RpcEvent | undefined {
+  const bytes = new Uint8Array(data);
+  const headerOffset = BINARY_TERMINAL_MAGIC.length + 4;
+  if (bytes.length < headerOffset) return undefined;
+  for (let index = 0; index < BINARY_TERMINAL_MAGIC.length; index += 1) {
+    if (bytes[index] !== BINARY_TERMINAL_MAGIC[index]) return undefined;
+  }
+  const headerLength =
+    (bytes[BINARY_TERMINAL_MAGIC.length] << 24) |
+    (bytes[BINARY_TERMINAL_MAGIC.length + 1] << 16) |
+    (bytes[BINARY_TERMINAL_MAGIC.length + 2] << 8) |
+    bytes[BINARY_TERMINAL_MAGIC.length + 3];
+  const bodyOffset = headerOffset + headerLength;
+  if (headerLength <= 0 || bodyOffset > bytes.length) return undefined;
+  const header = JSON.parse(new TextDecoder().decode(bytes.slice(headerOffset, bodyOffset))) as RpcEvent;
+  return {
+    ...header,
+    payload: {
+      ...(header.payload ?? {}),
+      terminalBytes: bytes.slice(bodyOffset),
+    },
+  };
+}
 
 function App() {
   const {
@@ -90,6 +116,7 @@ function App() {
   const projectPanes = isHostWorkspace ? [] : activeProjectId ? panes.filter((pane) => pane.projectId === activeProjectId) : panes;
   const defaultRows = activeCore?.terminalRows ?? frontendSettings.terminalRows;
   const defaultCols = activeCore?.terminalCols ?? frontendSettings.terminalCols;
+  const activeViewConversationIdRef = useRef<string | undefined>(activeViewConversationId);
 
   const refresh = useCallback(async () => {
     if (!api) {
@@ -111,8 +138,14 @@ function App() {
       setStatus(`Connected · protocol ${String(system.protocolVersion ?? 1)}`);
       setHealth('ok');
 
-      if (workspaceScope === 'host') {
-        if (activeProjectId) setActiveProject(undefined);
+      const latestState = useAppStore.getState();
+      const currentWorkspaceScope = latestState.workspaceScope;
+      const currentProjectId = latestState.activeProjectId;
+      const currentPaneId = latestState.activePaneId;
+      const currentConversationId = latestState.activeConversationId;
+
+      if (currentWorkspaceScope === 'host') {
+        if (currentProjectId) setActiveProject(undefined);
         setWorktrees([]);
         setWorkspaceTabs([]);
         setActiveWorktreeId(undefined);
@@ -121,10 +154,10 @@ function App() {
       }
 
       // Keep the active project valid even if it was deleted elsewhere.
-      const projectId = projectList.some((project) => project.id === activeProjectId)
-        ? activeProjectId
+      const projectId = projectList.some((project) => project.id === currentProjectId)
+        ? currentProjectId
         : projectList[0]?.id;
-      if (projectId !== activeProjectId) setActiveProject(projectId);
+      if (projectId !== currentProjectId) setActiveProject(projectId);
 
       if (projectId) {
         const treeList = await api.listWorktrees(projectId).catch(() => [] as Worktree[]);
@@ -139,7 +172,6 @@ function App() {
       }
 
       const projectPanes = projectId ? paneList.filter((pane) => pane.projectId === projectId) : paneList;
-      const currentPaneId = useAppStore.getState().activePaneId;
       const nextPaneId = currentPaneId && projectPanes.some((pane) => pane.id === currentPaneId) ? currentPaneId : projectPanes[0]?.id;
       if (nextPaneId !== currentPaneId) setActivePane(nextPaneId);
 
@@ -150,9 +182,7 @@ function App() {
       }
 
       const activePaneAfterSync = useAppStore.getState().activePaneId;
-      if (activePaneAfterSync) {
-        setActivePane(activePaneAfterSync);
-      } else if (!nextPaneId && activeConversationId && !conversationList.some((item) => item.id === activeConversationId)) {
+      if (!activePaneAfterSync && !nextPaneId && currentConversationId && !conversationList.some((item) => item.id === currentConversationId)) {
         setActiveConversation(conversationList[0]?.id);
       }
     } catch (error) {
@@ -160,8 +190,6 @@ function App() {
       setStatus(error instanceof Error ? error.message : 'Connection failed');
     }
   }, [
-    activeConversationId,
-    activePaneId,
     activeProjectId,
     activeWorktreeId,
     api,
@@ -179,7 +207,9 @@ function App() {
   // Hold the latest event handler in a ref so the socket only reconnects when the
   // core endpoint/key actually changes — not on every project or pane switch.
   const seqRef = useRef(0);
+  const lastTimelineSeqByConversationRef = useRef<Record<string, number>>({});
   const onEventRef = useRef<(event: RpcEvent) => void>(() => {});
+  activeViewConversationIdRef.current = activeViewConversationId;
   onEventRef.current = (parsed) => {
     if (parsed.type !== 'event') return;
     seqRef.current += 1;
@@ -187,14 +217,48 @@ function App() {
     setEvents((items) => [...items.slice(-200), stamped]);
     if (
       parsed.event === 'paneOwnershipChanged' ||
+      parsed.event === 'turn.accepted' ||
       parsed.event === 'turn.completed' ||
+      parsed.event === 'turn.failed' ||
+      parsed.event === 'turn.cancelled' ||
+      parsed.event === 'turn.rejected' ||
+      parsed.event === 'turn.retried' ||
       parsed.event === 'agent.session.bound' ||
       parsed.event === 'agent.session.updated' ||
+      parsed.event === 'agent.lifecycle.changed' ||
       parsed.event === 'agent.lock.changed'
     ) {
       void refresh();
     }
   };
+
+  const replayTimeline = useCallback(
+    async (conversationId?: string) => {
+      if (!api || !conversationId) return;
+      const afterSeq = lastTimelineSeqByConversationRef.current[conversationId] ?? 0;
+      const timeline = await api.listTimeline(conversationId, { afterSeq, limit: 500 }).catch(() => [] as TimelineEvent[]);
+      if (timeline.length === 0) return;
+      let maxTimelineSeq = afterSeq;
+      for (const item of timeline) {
+        maxTimelineSeq = Math.max(maxTimelineSeq, item.seq);
+        onEventRef.current({
+          type: 'event',
+          event: item.kind,
+          payload: {
+            conversationId: item.conversationId,
+            turnId: item.turnId,
+            ...(item.payload ?? {}),
+          },
+        });
+      }
+      lastTimelineSeqByConversationRef.current[conversationId] = maxTimelineSeq;
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    void replayTimeline(activeViewConversationId);
+  }, [activeViewConversationId, replayTimeline]);
 
   useEffect(() => {
     if (!api) {
@@ -206,15 +270,23 @@ function App() {
     let retry: number | undefined;
     const connect = () => {
       if (disposed) return;
-      socket = new WebSocket(api.wsUrl());
+      socket = new WebSocket(api.wsUrl({ terminalFrames: 'binary' }), api.wsProtocols());
+      socket.binaryType = 'arraybuffer';
       socket.onopen = () => {
         setStatus((current) => (current.startsWith('Connected') ? current : 'Connected · live'));
         setHealth('ok');
+        void replayTimeline(activeViewConversationIdRef.current);
       };
       socket.onerror = () => setHealth('warn');
       socket.onmessage = (message) => {
         try {
-          onEventRef.current(JSON.parse(message.data) as RpcEvent);
+          const event =
+            typeof message.data === 'string'
+              ? (JSON.parse(message.data) as RpcEvent)
+              : message.data instanceof ArrayBuffer
+                ? decodeBinaryRpcEvent(message.data)
+                : undefined;
+          if (event) onEventRef.current(event);
         } catch {
           // Ignore malformed frames rather than tearing the socket down.
         }
@@ -232,7 +304,7 @@ function App() {
       if (retry !== undefined) window.clearTimeout(retry);
       socket?.close();
     };
-  }, [api]);
+  }, [api, replayTimeline]);
 
   const activeProject = projects.find((project) => project.id === activeProjectId);
   const activeWorktree = worktrees.find((worktree) => worktree.id === activeWorktreeId);
@@ -267,8 +339,8 @@ function App() {
   };
 
   const activatePane = (id: string) => {
-    clearActiveWorkspaceTab();
     setActivePane(id);
+    clearActiveWorkspaceTab();
   };
 
   const switchMode = async (nextMode: 'terminal' | 'conversation') => {

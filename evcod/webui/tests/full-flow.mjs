@@ -16,6 +16,7 @@ const projectRoot = resolve(fileURLToPath(new URL(`../../.tmp/full-flow-project-
 const projectName = `Full Flow Browser Project ${runId}`;
 let browser;
 let paneId;
+const paneIdsForCleanup = [];
 let projectId;
 
 await mkdir(projectRoot, { recursive: true });
@@ -33,6 +34,51 @@ async function ensureSideSectionOpen(page, label, visibleSelector) {
     await toggle.click();
   }
   await page.locator(visibleSelector).first().waitFor();
+}
+
+async function waitForScreenRestore(page, paneId, marker) {
+  const deadline = Date.now() + 15_000;
+  let lastState;
+  while (Date.now() < deadline) {
+    lastState = await page.evaluate(
+      ({ id, expected }) => {
+        const key = `evcod.terminal.screen.v1.${id}`;
+        const raw = window.localStorage.getItem(key) ?? '';
+        let savedAt = '';
+        try {
+          savedAt = JSON.parse(raw).savedAt ?? '';
+        } catch {}
+        return {
+          source: document.querySelector('.terminal-host')?.getAttribute('data-restore-source') ?? '',
+          selectedPaneId: document.querySelector('.term-tab.selected .term-tab-main')?.getAttribute('data-pane-id') ?? '',
+          hasCache: raw.length > 0,
+          hasMarker: raw.includes(expected),
+          cacheLength: raw.length,
+          savedAt,
+          ageMs: savedAt ? Date.now() - Date.parse(savedAt) : null,
+          keys: Object.keys(window.localStorage).filter((item) => item.startsWith('evcod.terminal.screen.v1.')),
+        };
+      },
+      { id: paneId, expected: marker },
+    );
+    if (lastState.selectedPaneId === paneId && lastState.source === 'screen' && lastState.hasMarker) return;
+    await page.waitForTimeout(250);
+  }
+  throw new Error(`Terminal screen restore failed: ${JSON.stringify(lastState)}`);
+}
+
+async function waitForNewPane(beforeIds) {
+  const deadline = Date.now() + 15_000;
+  let panes = [];
+  while (Date.now() < deadline) {
+    panes = await fetch(`${coreBase}/api/terminal/panes`, {
+      headers: { authorization: `Bearer ${apiKey}` },
+    }).then((response) => response.json());
+    const pane = panes.find((item) => !beforeIds.has(item.id));
+    if (pane) return pane;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+  }
+  throw new Error(`Timed out waiting for new pane; panes=${JSON.stringify(panes)}`);
 }
 
 try {
@@ -142,6 +188,7 @@ try {
   const pane = panesAfter.find((item) => !paneIds.has(item.id));
   if (!pane || pane.cwd !== projectRoot) throw new Error(`Terminal pane cwd mismatch: ${pane?.cwd}`);
   paneId = pane.id;
+  paneIdsForCleanup.push(pane.id);
   await fetch(`${coreBase}/api/terminal/panes/${pane.id}/input`, {
     method: 'POST',
     headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
@@ -152,6 +199,50 @@ try {
     undefined,
     { timeout: 15_000 },
   );
+  await page.getByRole('button', { name: 'Open terminal paste fallback' }).click();
+  await page.getByRole('textbox', { name: 'Terminal paste text' }).fill('echo TERMINAL_QUICK_KEYS_OK');
+  await page.getByRole('button', { name: 'Send paste' }).click();
+  await page.getByRole('button', { name: 'Send Enter' }).click();
+  await page.waitForFunction(
+    () => document.querySelector('.terminal-host .xterm-rows')?.textContent?.includes('TERMINAL_QUICK_KEYS_OK'),
+    undefined,
+    { timeout: 15_000 },
+  );
+  const beforeRestorePane = await fetch(`${coreBase}/api/terminal/panes`, {
+    headers: { authorization: `Bearer ${apiKey}` },
+  }).then((response) => response.json());
+  const beforeRestoreIds = new Set(beforeRestorePane.map((item) => item.id));
+  await page.getByRole('button', { name: /New pane/i }).click();
+  await page.waitForFunction(
+    () => document.querySelector('.terminal-host')?.getAttribute('data-restore-source') !== 'empty',
+    undefined,
+    { timeout: 15_000 },
+  );
+  const secondPane = await waitForNewPane(beforeRestoreIds);
+  paneIdsForCleanup.push(secondPane.id);
+  await page.waitForFunction(
+    (id) => document.querySelector('.term-tab.selected .term-tab-main')?.getAttribute('data-pane-id') === id,
+    secondPane.id,
+    { timeout: 15_000 },
+  );
+  await fetch(`${coreBase}/api/terminal/panes/${secondPane.id}`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${apiKey}` },
+  });
+  const secondCleanupIndex = paneIdsForCleanup.indexOf(secondPane.id);
+  if (secondCleanupIndex >= 0) {
+    paneIdsForCleanup.splice(secondCleanupIndex, 1);
+  }
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.locator('.samuxy-shell').waitFor();
+  await page.getByText(projectName).first().click();
+  await page.locator('.terminal-host .xterm').waitFor();
+  await page.waitForFunction(
+    (id) => document.querySelector('.term-tab.selected .term-tab-main')?.getAttribute('data-pane-id') === id,
+    pane.id,
+    { timeout: 15_000 },
+  );
+  await waitForScreenRestore(page, pane.id, 'TERMINAL_QUICK_KEYS_OK');
 
   const conversation = await fetch(`${coreBase}/api/conversations`, {
     method: 'POST',
@@ -166,6 +257,56 @@ try {
   if (!Array.isArray(turn.messages) || turn.messages.length !== 1 || turn.messages[0].role !== 'user') {
     throw new Error('Conversation user-message flow failed');
   }
+  const agentMessage = await fetch(`${coreBase}/api/conversations/${conversation.id}/agent/messages`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      role: 'assistant',
+      kind: 'text',
+      content: 'timeline agent ',
+      turnId: turn.messages[0].turnId,
+      source: 'agent',
+      status: 'streaming',
+    }),
+  }).then((response) => response.json());
+  await fetch(`${coreBase}/api/conversations/${conversation.id}/agent/messages/${agentMessage.id}`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ delta: 'render ok', status: 'streaming' }),
+  });
+  await fetch(`${coreBase}/api/conversations/${conversation.id}/agent/messages/${agentMessage.id}`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'completed' }),
+  });
+  await fetch(`${coreBase}/api/conversations/${conversation.id}/queue`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ content: 'timeline queued prompt', source: 'web' }),
+  });
+  let blockedMessageReads = 0;
+  await page.route(`${coreBase}/api/conversations/${conversation.id}/messages`, async (route) => {
+    if (route.request().method() === 'GET') {
+      blockedMessageReads += 1;
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ message: 'messages endpoint intentionally blocked by full-flow timeline regression' }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.locator('button[title="Sync"]').click();
+  await ensureSideSectionOpen(page, 'Sessions', `.list-row:has-text("${conversation.title}")`);
+  await page.getByText(conversation.title).first().click();
+  await page.locator('.conversation').waitFor();
+  await expect(page.locator('.messages')).toContainText('verify full flow');
+  await expect(page.locator('.messages')).toContainText('timeline agent render ok');
+  await expect(page.getByLabel('Queued messages')).toContainText('timeline queued prompt');
+  if (blockedMessageReads > 0) {
+    throw new Error(`Chat render read /messages ${blockedMessageReads} time(s); expected timeline-only render`);
+  }
 
   await page.screenshot({ path: '../.tmp/full-flow-browser.png', fullPage: true });
 
@@ -175,8 +316,8 @@ try {
 
   console.log('full flow ok');
 } finally {
-  if (paneId) {
-    await fetch(`${coreBase}/api/terminal/panes/${paneId}`, {
+  for (const id of paneIdsForCleanup) {
+    await fetch(`${coreBase}/api/terminal/panes/${id}`, {
       method: 'DELETE',
       headers: { authorization: `Bearer ${apiKey}` },
     }).catch(() => {});

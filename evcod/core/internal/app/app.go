@@ -46,6 +46,7 @@ func (a *App) Serve(ctx context.Context) error {
 	_ = os.Setenv("EVCOD_CORE_URL", "http://"+a.cfg.Bind)
 	_ = os.Setenv("EVCOD_API_KEY", key)
 	a.services.Host.Start(ctx)
+	a.services.Chat.StartScheduledQueue(ctx)
 	server := &http.Server{
 		Addr:              a.cfg.Bind,
 		Handler:           api.NewRouter(a.services, a.cfg),
@@ -53,7 +54,7 @@ func (a *App) Serve(ctx context.Context) error {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		slog.Info("evcod go core listening", "addr", a.cfg.Bind, "apiKey", key)
+		slog.Info("evcod go core listening", "addr", a.cfg.Bind, "apiKeyReady", true)
 		errCh <- server.ListenAndServe()
 	}()
 

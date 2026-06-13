@@ -183,6 +183,71 @@ test('opencode mirror accepts wrapped terminal user message records', async () =
   assert(calls.some((call) => call[0] === 'completeTurn' && call[2] === 'turn-terminal' && call[3] === 'completed'));
 });
 
+test('opencode tool mirror emits canonical tool payload fields', async () => {
+  const calls = [];
+  const messages = [
+    {
+      data: {
+        id: 'assistant-tool',
+        role: 'assistant',
+        parts: [
+          {
+            id: 'tool-part',
+            type: 'tool_call',
+            name: 'Read',
+            state: { status: 'completed', input: { file: 'README.md' }, output: 'body' },
+          },
+        ],
+        completed: true,
+      },
+    },
+  ];
+  const core = {
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `message-${calls.length}`, ...message };
+    },
+    async updateMessage(conversationId, messageId, status, payload) {
+      calls.push(['updateMessage', conversationId, messageId, status, payload]);
+    },
+    close() {},
+  };
+  const controller = new OpencodeTuiController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    projectId: 'project-1',
+    cwd: process.cwd(),
+  });
+  controller.server = {
+    async listMessages() {
+      return messages;
+    },
+  };
+  controller.sessionId = 'opencode-session';
+  controller.session = { id: 'session-1' };
+  controller.currentTurnId = 'turn-tool';
+
+  await controller.syncOnce();
+
+  const toolCall = calls.find((call) => call[0] === 'createAgentMessage' && call[2].kind === 'tool_call')?.[2];
+  assert.equal(toolCall.payload.tool_call_id, 'assistant-tool:tool-part');
+  assert.equal(toolCall.payload.toolCallId, 'assistant-tool:tool-part');
+  assert.equal(toolCall.payload.turn_id, 'turn-tool');
+  assert.equal(toolCall.payload.name, 'Read');
+  assert.equal(toolCall.payload.toolName, 'Read');
+  assert.equal(toolCall.payload.status, 'completed');
+  assert.deepEqual(toolCall.payload.input, { file: 'README.md' });
+  assert.equal(toolCall.payload.output, 'body');
+  assert.equal(toolCall.payload.error, null);
+  assert(Object.hasOwn(toolCall.payload, 'raw_provider_payload'));
+
+  const toolResult = calls.find((call) => call[0] === 'createAgentMessage' && call[2].kind === 'tool_result')?.[2];
+  assert.equal(toolResult.payload.tool_call_id, 'assistant-tool:tool-part');
+  assert.equal(toolResult.payload.status, 'completed');
+  assert.equal(toolResult.payload.output, 'body');
+});
+
 test('opencode cancel aborts the server and releases the active turn as canceled', async () => {
   const calls = [];
   let relayHandler;

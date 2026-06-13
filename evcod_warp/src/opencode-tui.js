@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { OpencodeServer, delay, normalizeOpencodeMessage } from './opencode-server.js';
+import { buildToolPayload } from './tool-detail.js';
 
 const DEFAULT_MODEL = { providerID: 'opencode', modelID: 'big-pickle' };
 const POLL_INTERVAL_MS = 600;
@@ -53,10 +54,16 @@ export class OpencodeTuiController {
       paneId: this.paneId,
       agentType: 'opencode',
     });
+    await this.#updateLifecycle({ status: 'initializing', statusReason: 'opencode server starting' });
     const url = await this.#startServer();
     this.server = new OpencodeServer(url);
     await this.server.waitReady();
     this.sessionId = await this.server.createSession();
+    await this.#updateLifecycle({
+      status: 'idle',
+      statusReason: 'opencode session ready',
+      providerSessionId: this.sessionId,
+    });
     return { url, sessionId: this.sessionId };
   }
 
@@ -121,6 +128,9 @@ export class OpencodeTuiController {
   async enqueuePrompt(prompt, turnId, source) {
     if (!turnId || this.scheduledTurns.has(turnId)) return this.turnQueue;
     this.scheduledTurns.add(turnId);
+    if (this.session && !this.session.lockOwner) {
+      await this.#updateLifecycle({ status: 'pending_turn', statusReason: 'turn queued' });
+    }
     this.turnQueue = this.turnQueue.catch(() => undefined).then(() => this.promptFromChat(prompt, turnId, source));
     return this.turnQueue;
   }
@@ -133,7 +143,7 @@ export class OpencodeTuiController {
     this.currentTurnId = turnId || undefined;
     this.activeOwner = owner;
     try {
-      this.session = await this.core.acquireLock(this.session.id, owner, turnId);
+      this.session = await this.core.acquireLock(this.session.id, owner, turnId, undefined, this.sessionId);
       this.locked = true;
       if (owner !== 'terminal') this.#trackPendingWebEcho(prompt);
       await this.server.sendMessage(this.sessionId, prompt, this.model);
@@ -234,7 +244,7 @@ export class OpencodeTuiController {
     this.currentTurnId = turnId;
     this.activeOwner = 'terminal';
     if (this.session) {
-      this.session = await this.core.acquireLock(this.session.id, 'terminal', turnId).catch(() => this.session);
+      this.session = await this.core.acquireLock(this.session.id, 'terminal', turnId, undefined, this.sessionId).catch(() => this.session);
     }
   }
 
@@ -286,15 +296,30 @@ export class OpencodeTuiController {
         turnId: this.currentTurnId,
         status,
         source: 'agent',
-        payload: { toolCallId: key, toolName: part.toolName, input: part.input },
+        payload: buildToolPayload({
+          toolCallId: key,
+          toolName: part.toolName,
+          turnId: this.currentTurnId,
+          input: part.input,
+          output: part.output,
+          error: part.error,
+          status,
+          payload: part.raw ?? {},
+        }),
       });
       this.emitted.set(key, { messageId: call.id, status });
     } else if (prev.status !== status) {
       await this.core.updateMessage(this.conversationId, prev.messageId, status, {
-        toolName: part.toolName,
-        input: part.input,
-        output: part.output,
-        error: part.error,
+        ...buildToolPayload({
+          toolCallId: key,
+          toolName: part.toolName,
+          turnId: this.currentTurnId,
+          input: part.input,
+          output: part.output,
+          error: part.error,
+          status,
+          payload: part.raw ?? {},
+        }),
       });
       prev.status = status;
     }
@@ -308,7 +333,16 @@ export class OpencodeTuiController {
         turnId: this.currentTurnId,
         status,
         source: 'agent',
-        payload: { toolCallId: key, toolName: part.toolName, output: part.output, error: part.error },
+        payload: buildToolPayload({
+          toolCallId: key,
+          toolName: part.toolName,
+          turnId: this.currentTurnId,
+          input: part.input,
+          output: part.output,
+          error: part.error,
+          status,
+          payload: part.raw ?? {},
+        }),
       });
     }
   }
@@ -377,7 +411,13 @@ export class OpencodeTuiController {
     if (this.sessionId) await this.server?.abort(this.sessionId).catch(() => undefined);
     if (this.tuiProc && !this.tuiProc.killed) this.tuiProc.kill();
     if (this.serverProc && !this.serverProc.killed) this.serverProc.kill();
+    await this.#updateLifecycle({ status: 'closed', statusReason: 'controller stopped' });
     this.core.close?.();
+  }
+
+  async #updateLifecycle(patch) {
+    if (!this.session?.id || typeof this.core.updateSession !== 'function') return;
+    this.session = await this.core.updateSession(this.session.id, patch).catch(() => this.session);
   }
 }
 

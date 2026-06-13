@@ -2,12 +2,14 @@ package store
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,17 +23,25 @@ type Store struct {
 }
 
 type state struct {
-	APIKeys       []string                  `json:"apiKeys"`
-	Projects      []domain.Project          `json:"projects"`
-	Worktrees     []domain.Worktree         `json:"worktrees"`
-	WorkspaceTabs []domain.WorkspaceTab     `json:"workspaceTabs"`
-	Conversations []domain.Conversation     `json:"conversations"`
-	Messages      []domain.ChatMessage      `json:"messages"`
-	MessageSeq    int64                     `json:"messageSeq,omitempty"`
-	AgentSessions []domain.AgentSession     `json:"agentSessions,omitempty"`
-	TerminalPanes []domain.TerminalPane     `json:"terminalPanes"`
-	HostMetrics   []domain.HostMetricSample `json:"hostMetrics,omitempty"`
-	Meta          map[string]map[string]any `json:"meta,omitempty"`
+	APIKeys        []string                   `json:"apiKeys"`
+	Projects       []domain.Project           `json:"projects"`
+	Worktrees      []domain.Worktree          `json:"worktrees"`
+	WorkspaceTabs  []domain.WorkspaceTab      `json:"workspaceTabs"`
+	Conversations  []domain.Conversation      `json:"conversations"`
+	Messages       []domain.ChatMessage       `json:"messages"`
+	MessageSeq     int64                      `json:"messageSeq,omitempty"`
+	AgentSessions  []domain.AgentSession      `json:"agentSessions,omitempty"`
+	AgentTurns     []domain.AgentTurn         `json:"agentTurns,omitempty"`
+	TimelineEvents []domain.TimelineEvent     `json:"timelineEvents,omitempty"`
+	TimelineSeq    int64                      `json:"timelineSeq,omitempty"`
+	TimelineEpoch  string                     `json:"timelineEpoch,omitempty"`
+	Permissions    []domain.PermissionRequest `json:"permissions,omitempty"`
+	QueuedMessages []domain.QueuedMessage     `json:"queuedMessages,omitempty"`
+	AuditLogs      []domain.AuditLogEntry     `json:"auditLogs,omitempty"`
+	DeviceTokens   []domain.DeviceToken       `json:"deviceTokens,omitempty"`
+	TerminalPanes  []domain.TerminalPane      `json:"terminalPanes"`
+	HostMetrics    []domain.HostMetricSample  `json:"hostMetrics,omitempty"`
+	Meta           map[string]map[string]any  `json:"meta,omitempty"`
 }
 
 func Open(path string) (*Store, error) {
@@ -46,6 +56,9 @@ func Open(path string) (*Store, error) {
 	}
 	if s.data.Meta == nil {
 		s.data.Meta = map[string]map[string]any{}
+	}
+	if s.data.TimelineEpoch == "" {
+		s.data.TimelineEpoch = ID()
 	}
 	return s, nil
 }
@@ -76,14 +89,77 @@ func (s *Store) RotateAPIKey() (string, error) {
 }
 
 func (s *Store) CheckAPIKey(key string) bool {
+	return s.AuthenticateToken(key).Valid
+}
+
+func (s *Store) AuthenticateToken(key string) domain.TokenAuth {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, item := range s.data.APIKeys {
 		if item == key && item != "" {
-			return true
+			return domain.TokenAuth{Valid: true, TokenID: "legacy-api-key", Name: "Legacy API key", Scopes: []string{"admin"}, Legacy: true}
 		}
 	}
-	return false
+	hash := tokenHash(key)
+	for _, item := range s.data.DeviceTokens {
+		if !item.Revoked && item.TokenHash == hash && item.TokenHash != "" {
+			return domain.TokenAuth{Valid: true, TokenID: item.ID, Name: item.Name, Scopes: clone(item.Scopes)}
+		}
+	}
+	return domain.TokenAuth{}
+}
+
+func (s *Store) DeviceTokens() []domain.DeviceToken {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := clone(s.data.DeviceTokens)
+	for i := range out {
+		out[i].Token = ""
+		out[i].TokenHash = ""
+	}
+	return out
+}
+
+func (s *Store) CreateDeviceToken(name string, scopes []string) (domain.DeviceToken, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	token, err := newDeviceToken()
+	if err != nil {
+		return domain.DeviceToken{}, err
+	}
+	now := Now()
+	item := domain.DeviceToken{
+		ID:          ID(),
+		Name:        name,
+		Token:       token,
+		TokenHash:   tokenHash(token),
+		TokenPrefix: tokenPrefix(token),
+		Scopes:      scopes,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	s.data.DeviceTokens = append(s.data.DeviceTokens, item)
+	if err := s.saveLocked(); err != nil {
+		return domain.DeviceToken{}, err
+	}
+	item.TokenHash = ""
+	return item, nil
+}
+
+func (s *Store) RevokeDeviceToken(id string) (domain.DeviceToken, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.DeviceTokens {
+		if s.data.DeviceTokens[i].ID == id {
+			s.data.DeviceTokens[i].Revoked = true
+			s.data.DeviceTokens[i].UpdatedAt = Now()
+			item := s.data.DeviceTokens[i]
+			item.Token = ""
+			item.TokenHash = ""
+			return item, s.saveLocked()
+		}
+	}
+	return domain.DeviceToken{}, errors.New("device token not found")
 }
 
 func (s *Store) Projects() []domain.Project {
@@ -270,6 +346,17 @@ func (s *Store) Messages(conversationID string) []domain.ChatMessage {
 	return out
 }
 
+func (s *Store) Message(conversationID, messageID string) (domain.ChatMessage, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, item := range s.data.Messages {
+		if item.ConversationID == conversationID && item.ID == messageID {
+			return item, true
+		}
+	}
+	return domain.ChatMessage{}, false
+}
+
 func (s *Store) AddMessages(messages ...domain.ChatMessage) ([]domain.ChatMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -297,6 +384,225 @@ func (s *Store) UpdateMessage(conversationID, messageID string, update func(*dom
 		}
 	}
 	return domain.ChatMessage{}, errors.New("message not found")
+}
+
+func (s *Store) UpsertAgentTurn(turn domain.AgentTurn) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, item := range s.data.AgentTurns {
+		if item.ID == turn.ID && item.ConversationID == turn.ConversationID {
+			s.data.AgentTurns[i] = turn
+			return s.saveLocked()
+		}
+	}
+	s.data.AgentTurns = append(s.data.AgentTurns, turn)
+	return s.saveLocked()
+}
+
+func (s *Store) AgentTurns(conversationID string) []domain.AgentTurn {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]domain.AgentTurn, 0)
+	for _, item := range s.data.AgentTurns {
+		if conversationID == "" || item.ConversationID == conversationID {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func (s *Store) AgentTurn(conversationID, turnID string) (domain.AgentTurn, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, item := range s.data.AgentTurns {
+		if item.ConversationID == conversationID && item.ID == turnID {
+			return item, true
+		}
+	}
+	return domain.AgentTurn{}, false
+}
+
+func (s *Store) UpdateAgentTurn(conversationID, turnID string, update func(*domain.AgentTurn) error) (domain.AgentTurn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.AgentTurns {
+		if s.data.AgentTurns[i].ConversationID == conversationID && s.data.AgentTurns[i].ID == turnID {
+			if err := update(&s.data.AgentTurns[i]); err != nil {
+				return domain.AgentTurn{}, err
+			}
+			return s.data.AgentTurns[i], s.saveLocked()
+		}
+	}
+	return domain.AgentTurn{}, errors.New("agent turn not found")
+}
+
+func (s *Store) AddTimelineEvent(event domain.TimelineEvent) (domain.TimelineEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if event.Epoch == "" {
+		if s.data.TimelineEpoch == "" {
+			s.data.TimelineEpoch = ID()
+		}
+		event.Epoch = s.data.TimelineEpoch
+	}
+	if event.Seq == 0 {
+		s.data.TimelineSeq++
+		event.Seq = s.data.TimelineSeq
+	} else if event.Seq > s.data.TimelineSeq {
+		s.data.TimelineSeq = event.Seq
+	}
+	if event.CreatedAt == "" {
+		event.CreatedAt = Now()
+	}
+	s.data.TimelineEvents = append(s.data.TimelineEvents, event)
+	return event, s.saveLocked()
+}
+
+func (s *Store) Timeline(conversationID string, afterSeq int64, limit int) []domain.TimelineEvent {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+	out := make([]domain.TimelineEvent, 0)
+	for _, item := range s.data.TimelineEvents {
+		if conversationID != "" && item.ConversationID != conversationID {
+			continue
+		}
+		if item.Seq <= afterSeq {
+			continue
+		}
+		out = append(out, item)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func (s *Store) UpsertPermission(request domain.PermissionRequest) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, item := range s.data.Permissions {
+		if item.ID == request.ID && item.ConversationID == request.ConversationID {
+			s.data.Permissions[i] = request
+			return s.saveLocked()
+		}
+	}
+	s.data.Permissions = append(s.data.Permissions, request)
+	return s.saveLocked()
+}
+
+func (s *Store) Permissions(conversationID string) []domain.PermissionRequest {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]domain.PermissionRequest, 0)
+	for _, item := range s.data.Permissions {
+		if conversationID == "" || item.ConversationID == conversationID {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func (s *Store) UpdatePermission(conversationID, permissionID string, update func(*domain.PermissionRequest) error) (domain.PermissionRequest, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.Permissions {
+		if s.data.Permissions[i].ConversationID == conversationID && s.data.Permissions[i].ID == permissionID {
+			if err := update(&s.data.Permissions[i]); err != nil {
+				return domain.PermissionRequest{}, err
+			}
+			return s.data.Permissions[i], s.saveLocked()
+		}
+	}
+	return domain.PermissionRequest{}, errors.New("permission request not found")
+}
+
+func (s *Store) UpsertQueuedMessage(message domain.QueuedMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, item := range s.data.QueuedMessages {
+		if item.ID == message.ID && item.ConversationID == message.ConversationID {
+			s.data.QueuedMessages[i] = message
+			return s.saveLocked()
+		}
+	}
+	s.data.QueuedMessages = append(s.data.QueuedMessages, message)
+	return s.saveLocked()
+}
+
+func (s *Store) QueuedMessages(conversationID string) []domain.QueuedMessage {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]domain.QueuedMessage, 0)
+	for _, item := range s.data.QueuedMessages {
+		if conversationID == "" || item.ConversationID == conversationID {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func (s *Store) QueuedMessage(conversationID, messageID string) (domain.QueuedMessage, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, item := range s.data.QueuedMessages {
+		if item.ConversationID == conversationID && item.ID == messageID {
+			return item, true
+		}
+	}
+	return domain.QueuedMessage{}, false
+}
+
+func (s *Store) UpdateQueuedMessage(conversationID, messageID string, update func(*domain.QueuedMessage) error) (domain.QueuedMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.QueuedMessages {
+		if s.data.QueuedMessages[i].ConversationID == conversationID && s.data.QueuedMessages[i].ID == messageID {
+			if err := update(&s.data.QueuedMessages[i]); err != nil {
+				return domain.QueuedMessage{}, err
+			}
+			return s.data.QueuedMessages[i], s.saveLocked()
+		}
+	}
+	return domain.QueuedMessage{}, errors.New("queued message not found")
+}
+
+func (s *Store) AddAuditLog(entry domain.AuditLogEntry) (domain.AuditLogEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry.ID == "" {
+		entry.ID = ID()
+	}
+	if entry.CreatedAt == "" {
+		entry.CreatedAt = Now()
+	}
+	if entry.Outcome == "" {
+		entry.Outcome = "success"
+	}
+	s.data.AuditLogs = append(s.data.AuditLogs, entry)
+	if len(s.data.AuditLogs) > 5000 {
+		s.data.AuditLogs = append([]domain.AuditLogEntry(nil), s.data.AuditLogs[len(s.data.AuditLogs)-5000:]...)
+	}
+	return entry, s.saveLocked()
+}
+
+func (s *Store) AuditLogs(limit int) []domain.AuditLogEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	total := len(s.data.AuditLogs)
+	if limit > total {
+		limit = total
+	}
+	out := make([]domain.AuditLogEntry, 0, limit)
+	for i := total - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, s.data.AuditLogs[i])
+	}
+	return out
 }
 
 func (s *Store) AgentSessions(conversationID string) []domain.AgentSession {
@@ -445,6 +751,26 @@ func newKey() (string, error) {
 		return "", err
 	}
 	return "evcod_" + hex.EncodeToString(bytes[:]), nil
+}
+
+func newDeviceToken() (string, error) {
+	key, err := newKey()
+	if err != nil {
+		return "", err
+	}
+	return "evcod_dev_" + strings.TrimPrefix(key, "evcod_"), nil
+}
+
+func tokenHash(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
+}
+
+func tokenPrefix(value string) string {
+	if len(value) <= 14 {
+		return value
+	}
+	return value[:10] + "..." + value[len(value)-4:]
 }
 
 func ID() string {

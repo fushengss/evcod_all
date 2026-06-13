@@ -156,3 +156,111 @@ test('controller injects hidden agentContent for web-origin turns', async () => 
 
   assert.deepEqual(prompts, ['hidden mode prompt']);
 });
+
+test('controller reports lifecycle states when CORE supports session updates', async () => {
+  const updates = [];
+  const core = {
+    async createConversation() {
+      return { id: 'c1' };
+    },
+    async bindSession() {
+      return { id: 's1', conversationId: 'c1', lockVersion: 0 };
+    },
+    async updateSession(sessionId, patch) {
+      updates.push([sessionId, patch]);
+      return { id: sessionId, conversationId: 'c1', lockVersion: 0, ...patch };
+    },
+    async acquireLock() {
+      return { id: 's1', conversationId: 'c1', lockVersion: 1, status: 'running' };
+    },
+    async createAgentMessage(conversationId, message) {
+      return { id: 'm1', conversationId, ...message };
+    },
+    async appendDelta() {
+      return {};
+    },
+    async completeTurn() {
+      return {};
+    },
+    async releaseLock() {
+      return { id: 's1', conversationId: 'c1', lockVersion: 2, status: 'idle' };
+    },
+    close() {},
+  };
+  const backend = {
+    async initialize(context) {
+      this.context = context;
+    },
+    async newSession() {},
+    async prompt() {
+      await this.context.emit({ kind: 'text', content: 'ok', status: 'completed' });
+    },
+    async cancelPrompt() {},
+    async disconnect() {},
+  };
+  const controller = new SessionController({ core, backend, agentType: 'fake' });
+  await controller.start();
+  await controller.handleEvent({
+    type: 'event',
+    event: 'turn.requested',
+    payload: { conversationId: 'c1', turnId: 't1', source: 'web', message: { content: 'hello', source: 'web' } },
+  });
+  await controller.stop();
+
+  assert(updates.some((call) => call[1].status === 'initializing'));
+  assert(updates.some((call) => call[1].status === 'idle'));
+  assert(updates.some((call) => call[1].status === 'pending_turn'));
+  assert(updates.some((call) => call[1].status === 'closed'));
+});
+
+test('controller forwards permission responses to backend', async () => {
+  const responses = [];
+  const core = {
+    async createConversation() {
+      return { id: 'c1' };
+    },
+    async bindSession() {
+      return { id: 's1', conversationId: 'c1', lockVersion: 0 };
+    },
+    close() {},
+  };
+  const backend = {
+    async initialize(context) {
+      this.context = context;
+    },
+    async newSession() {},
+    async prompt() {},
+    async cancelPrompt() {},
+    async respondToPermission(input) {
+      responses.push(input);
+    },
+    async disconnect() {},
+  };
+  const controller = new SessionController({ core, backend, agentType: 'fake' });
+  await controller.start();
+  await controller.handleEvent({
+    type: 'event',
+    event: 'permission.responded',
+    payload: {
+      conversationId: 'c1',
+      permission: {
+        id: 'perm-1',
+        response: 'allow',
+        toolName: 'shell',
+      },
+    },
+  });
+
+  assert.deepEqual(responses, [
+    {
+      requestId: 'perm-1',
+      response: 'allow',
+      allow: true,
+      permission: {
+        id: 'perm-1',
+        response: 'allow',
+        toolName: 'shell',
+      },
+    },
+  ]);
+});

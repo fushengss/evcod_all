@@ -34,6 +34,7 @@ export type CoreRuntimeSettings = {
   platform: string;
   bind: string;
   dbPath: string;
+  webUIDir?: string;
   defaultShell: string;
   defaultStatePath: string;
   capabilities: Record<string, boolean>;
@@ -61,8 +62,15 @@ export type TerminalPane = {
 
 export type TerminalSnapshot = {
   paneId: string;
+  protocolVersion?: number;
+  op?: 'snapshot' | string;
+  seq?: number;
   data: string;
   encoding: 'base64';
+  byteLength?: number;
+  rows?: number;
+  cols?: number;
+  timestamp?: string;
 };
 
 export type Conversation = {
@@ -87,12 +95,77 @@ export type ChatMessage = {
   payload?: Record<string, unknown>;
 };
 
+export type AgentTurn = {
+  id: string;
+  conversationId: string;
+  userMessageId?: string;
+  source?: string;
+  status: string;
+  attemptId?: string;
+  consumerId?: string;
+  providerSessionId?: string;
+  requestedAt: string;
+  consumedAt?: string;
+  acceptedAt?: string;
+  invokedAt?: string;
+  completedAt?: string;
+  failedAt?: string;
+  cancelledAt?: string;
+  error?: string;
+  payload?: Record<string, unknown>;
+};
+
+export type TimelineEvent = {
+  seq: number;
+  epoch: string;
+  conversationId: string;
+  turnId?: string;
+  kind: string;
+  payload?: Record<string, unknown>;
+  createdAt: string;
+};
+
+export type PermissionRequest = {
+  id: string;
+  conversationId: string;
+  turnId?: string;
+  toolName?: string;
+  action?: string;
+  resources?: string[];
+  risk?: string;
+  choices?: string[];
+  defaultChoice?: string;
+  status: string;
+  response?: string;
+  responder?: string;
+  expiresAt?: string;
+  createdAt: string;
+  respondedAt?: string;
+  payload?: Record<string, unknown>;
+};
+
+export type QueuedMessage = {
+  id: string;
+  conversationId: string;
+  content: string;
+  source: string;
+  status: string;
+  scheduledAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  consumedAt?: string;
+  turnId?: string;
+  payload?: Record<string, unknown>;
+};
+
 export type AgentSession = {
   id: string;
   conversationId: string;
   paneId?: string;
   agentType: string;
   status: string;
+  statusReason?: string;
+  providerSessionId?: string;
   lockOwner?: 'web' | 'terminal' | string;
   lockVersion: number;
   turnId?: string;

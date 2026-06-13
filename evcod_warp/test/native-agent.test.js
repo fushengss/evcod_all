@@ -274,7 +274,9 @@ test('native startup failures are mirrored into chat and mark the session errore
   await new Promise((resolveWait) => setTimeout(resolveWait, 0));
 
   assert(calls.some((call) => call[0] === 'createAgentMessage' && call[2].kind === 'error' && call[2].content.includes('binary not found')));
-  assert.deepEqual(calls.find((call) => call[0] === 'updateSession'), ['updateSession', 'session-1', { status: 'error' }]);
+  assert(calls.some((call) => call[0] === 'updateSession' && call[2].status === 'initializing'));
+  assert(calls.some((call) => call[0] === 'updateSession' && call[2].status === 'idle'));
+  assert.deepEqual(calls.find((call) => call[0] === 'updateSession' && call[2].status === 'error'), ['updateSession', 'session-1', { status: 'error' }]);
   await controller.stop();
 });
 
@@ -327,7 +329,9 @@ test('native non-zero early exit is mirrored into chat once', async () => {
   const errors = calls.filter((call) => call[0] === 'createAgentMessage' && call[2].kind === 'error');
   assert.equal(errors.length, 1);
   assert(errors[0][2].content.includes('codex exited during startup'));
-  assert.deepEqual(calls.find((call) => call[0] === 'updateSession'), ['updateSession', 'session-1', { status: 'error' }]);
+  assert(calls.some((call) => call[0] === 'updateSession' && call[2].status === 'initializing'));
+  assert(calls.some((call) => call[0] === 'updateSession' && call[2].status === 'idle'));
+  assert.deepEqual(calls.find((call) => call[0] === 'updateSession' && call[2].status === 'error'), ['updateSession', 'session-1', { status: 'error' }]);
   await controller.stop();
 });
 
@@ -548,6 +552,108 @@ test('native agent cancel sends Ctrl-C to the native terminal and releases the t
   assert.deepEqual(calls.find((call) => call[0] === 'inputPane'), ['inputPane', 'pane-1', '\x03']);
   assert.deepEqual(calls.find((call) => call[0] === 'completeTurn'), ['completeTurn', 'conversation-1', 'turn-1', 'canceled']);
   assert.deepEqual(calls.find((call) => call[0] === 'releaseLock'), ['releaseLock', 'session-1', 'web', 'idle']);
+});
+
+test('native permission responses are mapped to provider TUI input', async () => {
+  const cases = [
+    { agentType: 'claude', allow: '1\r', deny: '2\r' },
+    { agentType: 'codex', allow: 'y\r', deny: 'n\r' },
+    { agentType: 'gemini', allow: 'y\r', deny: 'n\r' },
+    { agentType: 'qwen', allow: 'y\r', deny: 'n\r' },
+  ];
+
+  for (const item of cases) {
+    const projectPath = await mkdtemp(join(tmpdir(), `evcod-native-${item.agentType}-project-`));
+    const calls = [];
+    let relayHandler;
+    const core = {
+      async inputPane(paneId, data) {
+        calls.push(['inputPane', paneId, data]);
+      },
+      subscribe(handler) {
+        relayHandler = handler;
+        return { readyState: 1, addEventListener() {}, close() {} };
+      },
+      close() {},
+    };
+    const controller = new NativeAgentController({
+      core,
+      conversationId: 'conversation-1',
+      paneId: 'pane-1',
+      agentType: item.agentType,
+      projectPath,
+      permissionMode: 'ask-first',
+      env: { EVCOD_CLAUDE_AUTO_ACCEPT_BYPASS_WARNING: '0' },
+      spawnImpl() {
+        throw new Error('spawn should not run in this test');
+      },
+    });
+    controller.session = { id: 'session-1' };
+    controller.subscribe();
+
+    relayHandler({
+      type: 'event',
+      event: 'permission.responded',
+      payload: { conversationId: 'conversation-1', permission: { id: 'perm-allow', response: 'allow' } },
+    });
+    relayHandler({
+      type: 'event',
+      event: 'permission.responded',
+      payload: { conversationId: 'conversation-1', permission: { id: 'perm-deny', response: 'deny' } },
+    });
+    await new Promise((resolveWait) => setTimeout(resolveWait, 0));
+
+    assert.deepEqual(calls, [
+      ['inputPane', 'pane-1', item.allow],
+      ['inputPane', 'pane-1', item.deny],
+    ]);
+  }
+});
+
+test('native permission responses honor explicit terminal input mappings', async () => {
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-explicit-project-'));
+  const calls = [];
+  let relayHandler;
+  const core = {
+    async inputPane(paneId, data) {
+      calls.push(['inputPane', paneId, data]);
+    },
+    subscribe(handler) {
+      relayHandler = handler;
+      return { readyState: 1, addEventListener() {}, close() {} };
+    },
+    close() {},
+  };
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'claude',
+    projectPath,
+    permissionMode: 'ask-first',
+    env: { EVCOD_CLAUDE_AUTO_ACCEPT_BYPASS_WARNING: '0' },
+    spawnImpl() {
+      throw new Error('spawn should not run in this test');
+    },
+  });
+  controller.session = { id: 'session-1' };
+  controller.subscribe();
+
+  relayHandler({
+    type: 'event',
+    event: 'permission.responded',
+    payload: {
+      conversationId: 'conversation-1',
+      permission: {
+        id: 'perm-custom',
+        response: 'allow',
+        providerResponseInputs: { allow: '/approve' },
+      },
+    },
+  });
+  await new Promise((resolveWait) => setTimeout(resolveWait, 0));
+
+  assert.deepEqual(calls, [['inputPane', 'pane-1', '/approve\r']]);
 });
 
 test('queues all pending web prompts that arrive before native agent is ready', async () => {
