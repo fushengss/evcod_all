@@ -426,8 +426,8 @@ function HostFilesTab(props: { api: CoreApi; homeDir?: string }) {
             <small>{listing.parent}</small>
           </button>
         ) : null}
-        {(listing?.entries ?? []).map((entry) => (
-          <HostFileRow entry={entry} key={entry.path} onOpen={() => entry.isDir && void load(entry.path)} />
+        {(listing?.entries ?? []).map((entry, index) => (
+          <HostFileRow entry={entry} key={`${entry.path}:${entry.name}:${index}`} onOpen={() => entry.isDir && void load(entry.path)} />
         ))}
       </div>
     </section>

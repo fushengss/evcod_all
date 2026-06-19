@@ -174,6 +174,11 @@ type AgentSession struct {
 	ConversationID    string  `json:"conversationId"`
 	PaneID            *string `json:"paneId,omitempty"`
 	AgentType         string  `json:"agentType"`
+	Model             string  `json:"model,omitempty"`
+	PermissionMode    string  `json:"permissionMode,omitempty"`
+	Effort            string  `json:"effort,omitempty"`
+	FastMode          bool    `json:"fastMode,omitempty"`
+	PlanMode          bool    `json:"planMode,omitempty"`
 	Status            string  `json:"status"`
 	StatusReason      string  `json:"statusReason,omitempty"`
 	ProviderSessionID string  `json:"providerSessionId,omitempty"`

@@ -157,6 +157,20 @@ export function normalizeCodexTranscriptLine(line) {
   const type = payload.type;
   const special = normalizeSpecialMessage(payload, `codex:${type ?? line.type ?? 'event'}:${payload.id ?? line.timestamp ?? ''}`);
   if (special) return [special];
+  // Codex records the active model (and approval/sandbox) per turn in a
+  // turn_context record. Surface it as a session_config signal so the controller
+  // can mirror a CLI-side model switch back to the web UI (CLI -> UI sync).
+  if (line.type === 'turn_context') {
+    const model = String(payload.model ?? payload.collaboration_mode?.settings?.model ?? '').trim();
+    const permissionMode = codexPermissionMode(payload.approval_policy ?? payload.approvalPolicy ?? payload.collaboration_mode?.settings?.approval_policy);
+    const effort = String(payload.reasoning_effort ?? payload.reasoningEffort ?? payload.collaboration_mode?.settings?.reasoning_effort ?? '').trim();
+    const config = {};
+    if (model) config.model = model;
+    if (permissionMode) config.permissionMode = permissionMode;
+    if (effort) config.effort = effort;
+    if (Object.keys(config).length === 0) return [];
+    return [{ kind: 'session_config', status: 'completed', payload: config, key: `codex:turn_context:${payload.turn_id ?? line.timestamp ?? model ?? ''}` }];
+  }
   if (line.type === 'response_item') {
     if (type === 'message') {
       const text = extractCodexText(payload.content);
@@ -234,31 +248,15 @@ export function normalizeCodexTranscriptLine(line) {
     const usage = payload.info?.last_token_usage ?? payload.info?.total_token_usage ?? payload.info ?? payload;
     return [{ kind: 'usage', status: 'completed', payload: usage, key: `codex:usage:${line.timestamp ?? JSON.stringify(usage).slice(0, 80)}` }];
   }
-  if (line.type === 'event_msg' && type === 'user_message') {
-    const content = codexUserMessageText(payload);
-    return content.trim() && !shouldIgnoreSyntheticCodexUserMessage(content)
-      ? [{
-          role: 'user',
-          kind: 'text',
-          content,
-          status: 'completed',
-          payload,
-          key: `codex:user:${payload.id ?? line.timestamp ?? content.slice(0, 40)}`,
-        }]
-      : [];
-  }
-  if (line.type === 'event_msg' && isCodexAssistantMessageType(type)) {
-    const content = extractCodexText(payload.message ?? payload.text ?? payload.content ?? payload.delta);
-    return content
-      ? [{
-          role: 'assistant',
-          kind: 'text',
-          content,
-          status: 'completed',
-          payload,
-          key: `codex:${type}:${payload.id ?? line.timestamp ?? content.slice(0, 40)}`,
-        }]
-      : [];
+  // Codex writes every user/assistant message to the rollout twice: once as a
+  // durable `response_item` (handled above) and once as an `event_msg`
+  // (`user_message` / `agent_message`) for live streaming. Mirroring both would
+  // duplicate every message in the web chat, so the durable `response_item` is
+  // the single source of truth for message text and these `event_msg` variants
+  // are ignored. Reasoning is the exception: `response_item` reasoning summaries
+  // are often empty/encrypted, so readable reasoning only arrives via `event_msg`.
+  if (line.type === 'event_msg' && (type === 'user_message' || isCodexAssistantMessageType(type))) {
+    return [];
   }
   if (line.type === 'event_msg' && isCodexReasoningType(type)) {
     const content = extractCodexText(payload.delta ?? payload.text ?? payload.message ?? payload.reasoning ?? payload.content);
@@ -285,22 +283,19 @@ export function normalizeCodexTranscriptLine(line) {
   return [];
 }
 
-function codexUserMessageText(payload) {
-  if (payload.message != null) return String(payload.message);
-  if (payload.text != null) return String(payload.text);
-  if (payload.content != null) return extractCodexText(payload.content);
-  if (Array.isArray(payload.text_elements)) {
-    return payload.text_elements
-      .map((part) => (typeof part === 'string' ? part : part.text ?? part.content ?? part.message ?? ''))
-      .filter(Boolean)
-      .join('\n');
-  }
-  return '';
-}
-
 function shouldIgnoreSyntheticCodexUserMessage(content) {
   const normalized = String(content ?? '').trim();
   return normalized.startsWith('# AGENTS.md instructions') || normalized.startsWith('<environment_context>');
+}
+
+function codexPermissionMode(value) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  if (!normalized) return '';
+  if (['never', 'on-request', 'on_request', 'ask', 'ask-first', 'ask_first'].includes(normalized)) return 'ask-first';
+  if (['read-only', 'read_only', 'readonly'].includes(normalized)) return 'read-only';
+  if (['on-failure', 'on_failure', 'untrusted'].includes(normalized)) return 'ask-first';
+  if (['always', 'full-access', 'full_access', 'danger-full-access'].includes(normalized)) return 'full-access';
+  return '';
 }
 
 function isCodexAssistantMessageType(type) {

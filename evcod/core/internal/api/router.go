@@ -1296,6 +1296,9 @@ func (r *Router) agentLaunch(w http.ResponseWriter, req *http.Request) {
 		AgentType      string `json:"agentType"`
 		Model          string `json:"model"`
 		PermissionMode string `json:"permissionMode"`
+		Effort         string `json:"effort"`
+		FastMode       *bool  `json:"fastMode"`
+		PlanMode       *bool  `json:"planMode"`
 	}
 	if !decode(w, req, &body) {
 		return
@@ -1313,6 +1316,13 @@ func (r *Router) agentLaunch(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		writeResult(w, nil, err)
 		return
+	}
+	// Persist the chosen model/permission mode on the session (without firing a
+	// model-change inject — the agent picks these up via its launch args).
+	if strings.TrimSpace(body.Model) != "" || strings.TrimSpace(body.PermissionMode) != "" || strings.TrimSpace(body.Effort) != "" || body.FastMode != nil || body.PlanMode != nil {
+		if updated, cfgErr := r.services.Agent.SetConfig(session.ID, body.Model, body.PermissionMode, body.Effort, body.FastMode, body.PlanMode, "launch"); cfgErr == nil {
+			session = updated
+		}
 	}
 	args := []string{
 		"evcod-warp",
@@ -1374,11 +1384,20 @@ func (r *Router) agentSessionByID(w http.ResponseWriter, req *http.Request) {
 			Status            string `json:"status"`
 			StatusReason      string `json:"statusReason"`
 			ProviderSessionID string `json:"providerSessionId"`
+			Model             string `json:"model"`
+			PermissionMode    string `json:"permissionMode"`
+			Effort            string `json:"effort"`
+			FastMode          *bool  `json:"fastMode"`
+			PlanMode          *bool  `json:"planMode"`
+			ConfigSource      string `json:"configSource"`
 		}
 		if !decode(w, req, &body) {
 			return
 		}
 		session, err := r.services.Agent.Update(id, body.PaneID, body.AgentType, body.Status, body.StatusReason, body.ProviderSessionID)
+		if err == nil && (strings.TrimSpace(body.Model) != "" || strings.TrimSpace(body.PermissionMode) != "" || strings.TrimSpace(body.Effort) != "" || body.FastMode != nil || body.PlanMode != nil) {
+			session, err = r.services.Agent.SetConfig(id, body.Model, body.PermissionMode, body.Effort, body.FastMode, body.PlanMode, body.ConfigSource)
+		}
 		writeResult(w, session, err)
 	case req.Method == http.MethodPost && action == "lock":
 		var body struct {

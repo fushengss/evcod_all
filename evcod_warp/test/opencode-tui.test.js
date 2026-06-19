@@ -291,6 +291,88 @@ test('opencode cancel aborts the server and releases the active turn as canceled
   assert.deepEqual(calls.find((call) => call[0] === 'releaseLock'), ['releaseLock', 'session-1', 'web', 'idle']);
 });
 
+test('opencode consumes session config changes and uses the new model', async () => {
+  const calls = [];
+  let relayHandler;
+  const core = {
+    subscribe(handler) {
+      relayHandler = handler;
+      return { readyState: 1, addEventListener() {}, close() {} };
+    },
+    async inputPane(paneId, data) {
+      calls.push(['inputPane', paneId, data]);
+    },
+    async acquireLock(sessionId, owner, turnId, expectedVersion, providerSessionId) {
+      calls.push(['acquireLock', sessionId, owner, turnId, expectedVersion, providerSessionId]);
+      return { id: sessionId, lockOwner: owner, turnId };
+    },
+    async releaseLock(sessionId, owner, status) {
+      calls.push(['releaseLock', sessionId, owner, status]);
+      return { id: sessionId, status };
+    },
+    async completeTurn(conversationId, turnId, status) {
+      calls.push(['completeTurn', conversationId, turnId, status]);
+    },
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `message-${calls.length}`, ...message };
+    },
+    close() {},
+  };
+  const controller = new OpencodeTuiController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    projectId: 'project-1',
+    cwd: process.cwd(),
+    model: 'openai/gpt-5.4',
+  });
+  controller.session = { id: 'session-1' };
+  controller.sessionId = 'opencode-session';
+  controller.server = {
+    async sendMessage(sessionId, prompt, model) {
+      calls.push(['sendMessage', sessionId, prompt, model]);
+    },
+    async listMessages() {
+      return [{ info: { id: 'assistant-1', role: 'assistant', time: { completed: 1 } }, parts: [{ id: 'text', type: 'text', text: 'ok' }] }];
+    },
+  };
+
+  controller.subscribe();
+  relayHandler({
+    type: 'event',
+    event: 'agent.config.changed',
+    payload: {
+      conversationId: 'conversation-1',
+      model: 'anthropic/claude-sonnet-4-6',
+      permissionMode: 'ask-first',
+      effort: 'high',
+      fastMode: true,
+      planMode: true,
+      source: 'web',
+    },
+  });
+  relayHandler({
+    type: 'event',
+    event: 'agent.model.changed',
+    payload: { conversationId: 'conversation-1', model: 'anthropic/claude-sonnet-4-6', source: 'web' },
+  });
+  await controller.promptFromChat('hello', 'turn-1', 'web');
+
+  assert.equal(controller.permissionMode, 'ask-first');
+  assert.equal(controller.effort, 'high');
+  assert.equal(controller.fastMode, true);
+  assert.equal(controller.planMode, true);
+  assert.deepEqual(calls.find((call) => call[0] === 'inputPane'), ['inputPane', 'pane-1', '/model anthropic/claude-sonnet-4-6\r']);
+  assert.equal(calls.filter((call) => call[0] === 'inputPane').length, 1);
+  assert.deepEqual(calls.find((call) => call[0] === 'sendMessage'), [
+    'sendMessage',
+    'opencode-session',
+    'hello',
+    { providerID: 'anthropic', modelID: 'claude-sonnet-4-6' },
+  ]);
+});
+
 test('opencode catchUpPending replays every pending web prompt after the last assistant message', async () => {
   const prompts = [];
   const core = {

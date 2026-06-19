@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, utimesSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { NativeAgentController, encodeProjectPath, getAgentConfig } from '../src/native-agent.js';
@@ -427,6 +427,35 @@ for (const agentType of ['claude', 'codex', 'qwen']) {
   });
 }
 
+test('submits multi-line web prompts as a single bracketed paste, not line-by-line', async () => {
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-multiline-'));
+  const calls = [];
+  const core = {
+    async inputPane(paneId, data) {
+      calls.push(['inputPane', paneId, data]);
+    },
+  };
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'claude',
+    projectPath,
+    spawnImpl() {
+      throw new Error('spawn should not run in this test');
+    },
+  });
+  controller.inputReadyAt = 0;
+
+  const single = await controller.promptFromChat('just one line', 'turn-1', 'web');
+  assert.equal(single, true);
+  assert.deepEqual(calls.at(-1), ['inputPane', 'pane-1', 'just one line\r']);
+
+  await controller.promptFromChat('line one\nline two\nline three', 'turn-2', 'web');
+  // Wrapped in bracketed paste so the TUI keeps the newlines literal, then one CR.
+  assert.deepEqual(calls.at(-1), ['inputPane', 'pane-1', '\x1b[200~line one\nline two\nline three\x1b[201~\r']);
+});
+
 test('mirrors Codex response_item user and event_msg assistant records into CORE', async () => {
   const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
   const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
@@ -477,7 +506,7 @@ test('mirrors Codex response_item user and event_msg assistant records into CORE
       JSON.stringify({ type: 'response_item', timestamp: 'u1', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'from response item' }] } }),
       JSON.stringify({ type: 'event_msg', timestamp: 'r1', payload: { type: 'agent_reasoning_delta', delta: 'inspect ' } }),
       JSON.stringify({ type: 'event_msg', timestamp: 'r2', payload: { type: 'agent_reasoning_delta', delta: 'state' } }),
-      JSON.stringify({ type: 'event_msg', timestamp: 'a1', payload: { type: 'agent_message', message: 'answer from event' } }),
+      JSON.stringify({ type: 'response_item', timestamp: 'a1', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer from event' }] } }),
       JSON.stringify({ type: 'event_msg', timestamp: 'done1', payload: { type: 'task_complete', turn_id: 'codex-turn' } }),
       '',
     ].join('\n'),
@@ -496,6 +525,72 @@ test('mirrors Codex response_item user and event_msg assistant records into CORE
   assert.equal(agentMessages[2].content, 'answer from event');
   assert(calls.some((call) => call[0] === 'completeTurn' && call[2] === 'turn-terminal' && call[3] === 'completed'));
   assert(calls.some((call) => call[0] === 'releaseLock' && call[2] === 'terminal' && call[3] === 'idle'));
+
+  await controller.stop();
+});
+
+test('mirrors a CLI-side codex model switch back to the core as a terminal config change', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
+  const transcriptPath = join(projectPath, 'codex-model.jsonl');
+  const calls = [];
+
+  const core = {
+    async updateSession(id, patch) {
+      calls.push(['updateSession', id, patch]);
+      return { id, ...patch };
+    },
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `message-${calls.length}`, ...message };
+    },
+    async sendUserMessage(conversationId, content, source) {
+      return { messages: [{ id: 'u', role: 'user', turnId: 't', content, source }] };
+    },
+    async acquireLock(id, owner, turnId) {
+      return { id, lockOwner: owner, lockTurnId: turnId };
+    },
+    async releaseLock(id, owner, status) {
+      return { id, status };
+    },
+    async completeTurn() {},
+  };
+
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'codex',
+    projectPath,
+    homeDir,
+    model: 'gpt-5',
+    spawnImpl() {
+      throw new Error('spawn should not run in this test');
+    },
+  });
+  controller.agentConfig = getAgentConfig('codex', projectPath, { homeDir });
+  controller.parseTranscriptLine = controller.agentConfig.parseTranscriptLine;
+  controller.transcriptPath = transcriptPath;
+  controller.session = { id: 'session-1' };
+
+  await writeFile(
+    transcriptPath,
+    [
+      // Same model as launch -> no redundant push.
+      JSON.stringify({ type: 'turn_context', timestamp: 'tc1', payload: { turn_id: 't1', cwd: projectPath, model: 'gpt-5' } }),
+      // User switched the model in the TUI -> push back to core (source terminal).
+      JSON.stringify({ type: 'turn_context', timestamp: 'tc2', payload: { turn_id: 't2', cwd: projectPath, model: 'gpt-5.5' } }),
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  await controller.syncOnce();
+
+  const updates = calls.filter((call) => call[0] === 'updateSession');
+  assert.equal(updates.length, 1);
+  assert.deepEqual(updates[0], ['updateSession', 'session-1', { model: 'gpt-5.5', configSource: 'terminal' }]);
+  // session_config signals must not leak into the chat as messages.
+  assert.equal(calls.filter((call) => call[0] === 'createAgentMessage').length, 0);
 
   await controller.stop();
 });
@@ -552,6 +647,117 @@ test('native agent cancel sends Ctrl-C to the native terminal and releases the t
   assert.deepEqual(calls.find((call) => call[0] === 'inputPane'), ['inputPane', 'pane-1', '\x03']);
   assert.deepEqual(calls.find((call) => call[0] === 'completeTurn'), ['completeTurn', 'conversation-1', 'turn-1', 'canceled']);
   assert.deepEqual(calls.find((call) => call[0] === 'releaseLock'), ['releaseLock', 'session-1', 'web', 'idle']);
+});
+
+test('web model changes are injected into the native TUI, terminal-origin ones are not', async () => {
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-model-'));
+  const calls = [];
+  let relayHandler;
+  const core = {
+    async inputPane(paneId, data) {
+      calls.push(['inputPane', paneId, data]);
+    },
+    subscribe(handler) {
+      relayHandler = handler;
+      return { readyState: 1, addEventListener() {}, close() {} };
+    },
+    close() {},
+  };
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'codex',
+    projectPath,
+    spawnImpl() {
+      throw new Error('spawn should not run in this test');
+    },
+  });
+  controller.session = { id: 'session-1' };
+  controller.subscribe();
+
+  relayHandler({
+    type: 'event',
+    event: 'agent.model.changed',
+    payload: { conversationId: 'conversation-1', model: 'gpt-5-codex', source: 'web' },
+  });
+  // Core also emits the broader config event for the same model change; the
+  // native TUI should receive one slash command, not two.
+  relayHandler({
+    type: 'event',
+    event: 'agent.config.changed',
+    payload: { conversationId: 'conversation-1', model: 'gpt-5-codex', source: 'web' },
+  });
+  // A change the CLI already applied (launch/terminal) must not be re-typed.
+  relayHandler({
+    type: 'event',
+    event: 'agent.model.changed',
+    payload: { conversationId: 'conversation-1', model: 'gpt-5', source: 'launch' },
+  });
+  // A change for a different conversation must be ignored.
+  relayHandler({
+    type: 'event',
+    event: 'agent.model.changed',
+    payload: { conversationId: 'other', model: 'gpt-4', source: 'web' },
+  });
+  await new Promise((resolveWait) => setTimeout(resolveWait, 0));
+
+  assert.deepEqual(calls, [['inputPane', 'pane-1', '/model gpt-5-codex\r']]);
+});
+
+test('native agent consumes full session config changes without echo loops', async () => {
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-config-'));
+  const calls = [];
+  let relayHandler;
+  const core = {
+    async inputPane(paneId, data) {
+      calls.push(['inputPane', paneId, data]);
+    },
+    subscribe(handler) {
+      relayHandler = handler;
+      return { readyState: 1, addEventListener() {}, close() {} };
+    },
+    close() {},
+  };
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'conversation-1',
+    paneId: 'pane-1',
+    agentType: 'claude',
+    projectPath,
+    spawnImpl() {
+      throw new Error('spawn should not run in this test');
+    },
+  });
+  controller.session = { id: 'session-1' };
+  controller.subscribe();
+
+  relayHandler({
+    type: 'event',
+    event: 'agent.config.changed',
+    payload: {
+      conversationId: 'conversation-1',
+      model: 'claude-sonnet-4-6',
+      permissionMode: 'ask-first',
+      effort: 'high',
+      fastMode: true,
+      planMode: true,
+      source: 'web',
+    },
+  });
+  relayHandler({
+    type: 'event',
+    event: 'agent.config.changed',
+    payload: { conversationId: 'conversation-1', model: 'claude-opus-4-8', source: 'terminal' },
+  });
+  await new Promise((resolveWait) => setTimeout(resolveWait, 0));
+
+  assert.equal(controller.model, 'claude-opus-4-8');
+  assert.equal(controller.permissionMode, 'ask-first');
+  assert.equal(controller.effort, 'high');
+  assert.equal(controller.fastMode, true);
+  assert.equal(controller.planMode, true);
+  assert.deepEqual(calls, [['inputPane', 'pane-1', '/model claude-sonnet-4-6\r']]);
 });
 
 test('native permission responses are mapped to provider TUI input', async () => {
@@ -964,6 +1170,117 @@ test('starts a new terminal-origin turn without inheriting the previous active t
   const assistantMessages = calls.filter((call) => call[0] === 'createAgentMessage').map((call) => call[2]);
   assert.equal(assistantMessages.find((message) => message.content === 'first answer')?.turnId, 'turn-first');
   assert.equal(assistantMessages.find((message) => message.content === 'second answer')?.turnId, 'turn-second');
+
+  await controller.stop();
+});
+
+test('follows a transcript rotation within a scoped project dir without losing messages', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
+  const transcriptDir = join(homeDir, '.claude', 'projects', encodeProjectPath(projectPath));
+  await mkdir(transcriptDir, { recursive: true });
+  const fileA = join(transcriptDir, 'a.jsonl');
+  const fileB = join(transcriptDir, 'b.jsonl');
+  const calls = [];
+  const core = {
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `m${calls.length}`, ...message };
+    },
+    async completeTurn() {},
+    close() {},
+  };
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'c1',
+    paneId: 'p1',
+    agentType: 'claude',
+    projectPath,
+    homeDir,
+    env: { EVCOD_NATIVE_IMPLICIT_TURN_COMPLETE_MS: '-1' },
+    spawnImpl() {
+      throw new Error('spawn should not run in this test');
+    },
+  });
+  controller.agentConfig = getAgentConfig('claude', projectPath, { homeDir });
+  controller.parseTranscriptLine = controller.agentConfig.parseTranscriptLine;
+  controller.transcriptPath = fileA;
+
+  await writeFile(fileA, JSON.stringify({ type: 'assistant', uuid: 'a1', message: { content: [{ type: 'text', text: 'answer A' }] } }) + '\n', 'utf8');
+  utimesSync(fileA, new Date(Date.now() - 10000), new Date(Date.now() - 10000));
+  await controller.syncOnce();
+  assert(calls.some((call) => call[0] === 'createAgentMessage' && call[2].content === 'answer A'));
+
+  // A fresh session file appears (rotation) while file A goes idle.
+  await writeFile(fileB, JSON.stringify({ type: 'assistant', uuid: 'b1', message: { content: [{ type: 'text', text: 'answer B' }] } }) + '\n', 'utf8');
+  utimesSync(fileB, new Date(Date.now() + 10000), new Date(Date.now() + 10000));
+  await controller.syncOnce();
+
+  assert.equal(controller.transcriptPath, fileB);
+  assert(calls.some((call) => call[0] === 'createAgentMessage' && call[2].content === 'answer B'));
+
+  await controller.stop();
+});
+
+test('does not follow a newer codex rollout belonging to a different project', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'evcod-native-home-'));
+  const projectPath = await mkdtemp(join(tmpdir(), 'evcod-native-project-'));
+  const sessionsDir = join(homeDir, '.codex', 'sessions');
+  await mkdir(sessionsDir, { recursive: true });
+  const ours = join(sessionsDir, 'ours.jsonl');
+  const foreign = join(sessionsDir, 'foreign.jsonl');
+  const calls = [];
+  const core = {
+    async createAgentMessage(conversationId, message) {
+      calls.push(['createAgentMessage', conversationId, message]);
+      return { id: `m${calls.length}`, ...message };
+    },
+    async completeTurn() {},
+    close() {},
+  };
+  const controller = new NativeAgentController({
+    core,
+    conversationId: 'c1',
+    paneId: 'p1',
+    agentType: 'codex',
+    projectPath,
+    homeDir,
+    env: { EVCOD_NATIVE_IMPLICIT_TURN_COMPLETE_MS: '-1' },
+    spawnImpl() {
+      throw new Error('spawn should not run in this test');
+    },
+  });
+  controller.agentConfig = getAgentConfig('codex', projectPath, { homeDir });
+  controller.parseTranscriptLine = controller.agentConfig.parseTranscriptLine;
+  controller.transcriptPath = ours;
+
+  await writeFile(
+    ours,
+    [
+      JSON.stringify({ type: 'session_meta', payload: { cwd: projectPath } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer ours' }] } }),
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  utimesSync(ours, new Date(Date.now() - 10000), new Date(Date.now() - 10000));
+  await controller.syncOnce();
+  assert(calls.some((call) => call[0] === 'createAgentMessage' && call[2].content === 'answer ours'));
+
+  await writeFile(
+    foreign,
+    [
+      JSON.stringify({ type: 'session_meta', payload: { cwd: '/some/other/project' } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'answer foreign' }] } }),
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  utimesSync(foreign, new Date(Date.now() + 10000), new Date(Date.now() + 10000));
+  await controller.syncOnce();
+
+  assert.equal(controller.transcriptPath, ours);
+  assert(!calls.some((call) => call[0] === 'createAgentMessage' && call[2].content === 'answer foreign'));
 
   await controller.stop();
 });

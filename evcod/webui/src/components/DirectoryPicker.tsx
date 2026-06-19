@@ -102,7 +102,7 @@ export function DirectoryPicker(props: {
           <div className="crumbs">
             {crumbs.length === 0 ? <span className="muted">Default locations</span> : null}
             {crumbs.map((crumb, index) => (
-              <span className="crumb" key={crumb.path}>
+              <span className="crumb" key={`${crumb.path}:${index}`}>
                 <button onClick={() => load(crumb.path)}>{crumb.label}</button>
                 {index < crumbs.length - 1 ? <span className="crumb-sep">/</span> : null}
               </span>
@@ -149,8 +149,8 @@ export function DirectoryPicker(props: {
               <span>No sub-folders here.</span>
             </div>
           ) : null}
-          {listing?.entries.map((entry) => (
-            <button className="directory-row" key={entry.path} onClick={() => load(entry.path)}>
+          {listing?.entries.map((entry, index) => (
+            <button className="directory-row" key={`${entry.path}:${entry.name}:${index}`} onClick={() => load(entry.path)}>
               <Folder size={14} />
               <span>{entry.name}</span>
               <small>{entry.path}</small>

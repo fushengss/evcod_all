@@ -22,7 +22,12 @@ export class OpencodeTuiController {
     this.paneId = paneId;
     this.projectId = projectId;
     this.cwd = cwd;
-    this.model = model;
+    this.model = parseOpencodeModel(model) ?? model;
+    this.modelKey = opencodeModelKey(this.model);
+    this.permissionMode = undefined;
+    this.effort = undefined;
+    this.fastMode = false;
+    this.planMode = false;
     this.attach = attach;
     this.server = undefined;
     this.serverProc = undefined;
@@ -118,6 +123,8 @@ export class OpencodeTuiController {
       if (message?.source === 'agent' || source === 'agent' || source === 'terminal') return;
       const turnId = String(event.payload.turnId ?? message?.turnId ?? '');
       await this.enqueuePrompt(agentPromptFromMessage(message, event.payload), turnId, source);
+    } else if (event.event === 'agent.config.changed' || event.event === 'agent.model.changed') {
+      await this.#applySessionConfigEvent(event.payload, { modelOnly: event.event === 'agent.model.changed' });
     } else if (event.event === 'agent.cancel.requested') {
       if (this.currentTurnId) this.cancelledTurns.add(this.currentTurnId);
       if (this.sessionId) await this.server.abort(this.sessionId);
@@ -378,6 +385,28 @@ export class OpencodeTuiController {
     });
   }
 
+  async #applySessionConfigEvent(config, { modelOnly = false } = {}) {
+    const source = String(config?.source ?? 'web');
+    const model = parseOpencodeModel(config?.model);
+    const nextModelKey = opencodeModelKey(model);
+    const shouldSwitchModel = source === 'web' && model && nextModelKey !== this.modelKey;
+    if (model) {
+      this.model = model;
+      this.modelKey = nextModelKey;
+    }
+    if (!modelOnly) {
+      const permissionMode = String(config?.permissionMode ?? '').trim();
+      const effort = String(config?.effort ?? '').trim();
+      if (permissionMode) this.permissionMode = permissionMode;
+      if (effort) this.effort = effort;
+      if (typeof config?.fastMode === 'boolean') this.fastMode = config.fastMode;
+      if (typeof config?.planMode === 'boolean') this.planMode = config.planMode;
+    }
+    if (shouldSwitchModel && this.paneId && typeof this.core.inputPane === 'function') {
+      await this.core.inputPane(this.paneId, terminalSubmit(`/model ${model.providerID}/${model.modelID}`)).catch(() => undefined);
+    }
+  }
+
   async #completeActiveTurn(status) {
     if (!this.currentTurnId || this.completedTurns.has(this.currentTurnId)) return;
     const turnId = this.currentTurnId;
@@ -424,6 +453,24 @@ export class OpencodeTuiController {
 function quote(value) {
   if (/^[A-Za-z0-9_./:\\-]+$/.test(value)) return value;
   return `"${value.replace(/(["\\])/g, '\\$1')}"`;
+}
+
+function parseOpencodeModel(value) {
+  if (value && typeof value === 'object' && value.providerID && value.modelID) {
+    return { providerID: String(value.providerID), modelID: String(value.modelID) };
+  }
+  const text = String(value ?? '').trim();
+  const slash = text.indexOf('/');
+  if (slash <= 0 || slash === text.length - 1) return undefined;
+  return { providerID: text.slice(0, slash), modelID: text.slice(slash + 1) };
+}
+
+function opencodeModelKey(model) {
+  return model?.providerID && model?.modelID ? `${model.providerID}/${model.modelID}` : '';
+}
+
+function terminalSubmit(value) {
+  return `${value}\r`;
 }
 
 function normalizePrompt(value) {

@@ -994,6 +994,25 @@ func parseWindowsNetstat(output, protocol string, processNames map[int]string) [
 }
 
 func unixPorts(processNames map[int]string) ([]domain.HostPort, error) {
+	if goruntime.GOOS == "darwin" {
+		ports, err := lsofPorts(processNames)
+		if err != nil {
+			return []domain.HostPort{}, nil
+		}
+		return ports, nil
+	}
+	ports, err := ssPorts(processNames)
+	if err == nil {
+		return ports, nil
+	}
+	ports, err = lsofPorts(processNames)
+	if err != nil {
+		return []domain.HostPort{}, nil
+	}
+	return ports, nil
+}
+
+func ssPorts(processNames map[int]string) ([]domain.HostPort, error) {
 	out, err := runHostCommand(3500*time.Millisecond, "ss", "-tunlp")
 	if err != nil {
 		return nil, err
@@ -1023,6 +1042,53 @@ func unixPorts(processNames map[int]string) ([]domain.HostPort, error) {
 		})
 	}
 	return ports, nil
+}
+
+func lsofPorts(processNames map[int]string) ([]domain.HostPort, error) {
+	out, err := runHostCommand(3500*time.Millisecond, "lsof", "-nP", "-iTCP", "-iUDP")
+	if err != nil {
+		return nil, err
+	}
+	return parseLsofPorts(out, processNames), nil
+}
+
+func parseLsofPorts(output string, processNames map[int]string) []domain.HostPort {
+	ports := []domain.HostPort{}
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 9 || fields[0] == "COMMAND" {
+			continue
+		}
+		protocol := strings.ToUpper(fields[7])
+		if protocol != "TCP" && protocol != "UDP" {
+			continue
+		}
+		nameField := strings.Join(fields[8:], " ")
+		state := ""
+		if idx := strings.LastIndex(nameField, " ("); idx >= 0 && strings.HasSuffix(nameField, ")") {
+			state = strings.TrimSuffix(strings.TrimPrefix(nameField[idx+1:], "("), ")")
+			nameField = strings.TrimSpace(nameField[:idx])
+		}
+		local := strings.TrimSpace(strings.SplitN(nameField, "->", 2)[0])
+		localAddress, localPort := splitAddressPort(local)
+		if localPort == "" || localPort == "*" {
+			continue
+		}
+		pid, _ := strconv.Atoi(fields[1])
+		processName := processNames[pid]
+		if processName == "" {
+			processName = fields[0]
+		}
+		ports = append(ports, domain.HostPort{
+			Protocol:     protocol,
+			LocalAddress: localAddress,
+			LocalPort:    localPort,
+			State:        state,
+			PID:          pid,
+			ProcessName:  processName,
+		})
+	}
+	return ports
 }
 
 func parseSSProcess(value string) (int, string) {

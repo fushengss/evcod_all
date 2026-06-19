@@ -2193,6 +2193,87 @@ func (s *AgentService) Update(id, paneID, agentType, status, statusReason, provi
 	return session, nil
 }
 
+// SetConfig persists the selected model and turn controls on a session and
+// announces the change so the running agent (warp) can sync it into the native
+// CLI. Empty string values and nil booleans leave the corresponding field
+// untouched. `source` records where the change came from ("web" or "terminal")
+// so consumers can avoid echo loops.
+func (s *AgentService) SetConfig(id, model, permissionMode, effort string, fastMode, planMode *bool, source string) (domain.AgentSession, error) {
+	model = strings.TrimSpace(model)
+	permissionMode = strings.TrimSpace(permissionMode)
+	effort = strings.TrimSpace(effort)
+	if source == "" {
+		source = "web"
+	}
+	modelChanged := false
+	configChanged := false
+	session, err := s.store.UpdateAgentSession(id, func(session *domain.AgentSession) error {
+		if model != "" && model != session.Model {
+			session.Model = model
+			modelChanged = true
+			configChanged = true
+		}
+		if permissionMode != "" && permissionMode != session.PermissionMode {
+			session.PermissionMode = permissionMode
+			configChanged = true
+		}
+		if effort != "" && effort != session.Effort {
+			session.Effort = effort
+			configChanged = true
+		}
+		if fastMode != nil && *fastMode != session.FastMode {
+			session.FastMode = *fastMode
+			configChanged = true
+		}
+		if planMode != nil && *planMode != session.PlanMode {
+			session.PlanMode = *planMode
+			configChanged = true
+		}
+		session.UpdatedAt = store.Now()
+		return nil
+	})
+	if err != nil {
+		return domain.AgentSession{}, err
+	}
+	s.publishSession("agent.session.updated", session)
+	if configChanged || modelChanged {
+		paneID := ""
+		if session.PaneID != nil {
+			paneID = *session.PaneID
+		}
+		payload := map[string]any{
+			"sessionId":      session.ID,
+			"conversationId": session.ConversationID,
+			"paneId":         paneID,
+			"agentType":      session.AgentType,
+			"model":          session.Model,
+			"permissionMode": session.PermissionMode,
+			"effort":         session.Effort,
+			"fastMode":       session.FastMode,
+			"planMode":       session.PlanMode,
+			"source":         source,
+			"timestamp":      store.Now(),
+		}
+		s.events.Publish("agent.config.changed", payload)
+	}
+	if modelChanged {
+		paneID := ""
+		if session.PaneID != nil {
+			paneID = *session.PaneID
+		}
+		s.events.Publish("agent.model.changed", map[string]any{
+			"sessionId":      session.ID,
+			"conversationId": session.ConversationID,
+			"paneId":         paneID,
+			"agentType":      session.AgentType,
+			"model":          session.Model,
+			"source":         source,
+			"timestamp":      store.Now(),
+		})
+	}
+	return session, nil
+}
+
 func (s *AgentService) AcquireLock(id, owner, turnID string, expectedVersion *int64, providerSessionID string) (domain.AgentSession, error) {
 	if strings.TrimSpace(owner) == "" {
 		return domain.AgentSession{}, errors.New("lock owner is required")

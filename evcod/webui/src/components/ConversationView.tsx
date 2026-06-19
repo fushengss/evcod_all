@@ -206,12 +206,23 @@ export function ConversationView(props: {
   useEffect(() => {
     if (session?.agentType) {
       setAgentType(session.agentType);
-      setModel(defaultModelForAgent(session.agentType));
+      // Prefer the model persisted on the session so the selector reflects the
+      // live agent (and stays in sync after a model change) instead of resetting
+      // to the agent default on every session update.
+      setModel(session.model?.trim() ? session.model : defaultModelForAgent(session.agentType));
+      setPermissionMode(session.permissionMode?.trim() ? session.permissionMode : 'full-access');
+      setEffort(session.effort?.trim() ? session.effort : 'extra-high');
+      setFastMode(Boolean(session.fastMode));
+      setPlanMode(Boolean(session.planMode));
       return;
     }
     const nextAgent = activeCore?.defaultAgentType ?? frontendSettings.defaultAgentType;
     setAgentType(nextAgent);
     setModel(defaultModelForAgent(nextAgent));
+    setPermissionMode('full-access');
+    setEffort('extra-high');
+    setFastMode(false);
+    setPlanMode(false);
   }, [activeCore?.defaultAgentType, activeCore?.defaultOpenCodeModel, frontendSettings.defaultAgentType, frontendSettings.defaultOpenCodeModel, session]);
 
   useEffect(() => {
@@ -338,6 +349,9 @@ export function ConversationView(props: {
         agentType,
         model: model.trim() ? model : undefined,
         permissionMode,
+        effort,
+        fastMode,
+        planMode,
       });
       const next = launched.session;
       await catchUpTimeline(conversationId);
@@ -558,6 +572,44 @@ export function ConversationView(props: {
     setModel(defaultModelForAgent(nextAgent));
   }
 
+  function handleModelChange(nextModel: string) {
+    setModel(nextModel);
+    // When a session is already running, push the change so the core records it
+    // and warp types the model switch into the native CLI (two-way model sync).
+    const live = session?.id && session.status !== 'closed' && session.status !== 'unbound';
+    if (props.api && live && nextModel.trim() && nextModel !== session?.model) {
+      props.api
+        .updateAgentSession(session!.id, { model: nextModel, configSource: 'web' })
+        .catch((error) => toastError(error, 'Could not update model'));
+    }
+  }
+
+  function updateSessionControls(patch: Partial<Pick<AgentSession, 'permissionMode' | 'effort' | 'fastMode' | 'planMode'>>) {
+    const live = session?.id && session.status !== 'closed' && session.status !== 'unbound';
+    if (!props.api || !live) return;
+    props.api.updateAgentSession(session!.id, { ...patch, configSource: 'web' }).catch((error) => toastError(error, 'Could not update controls'));
+  }
+
+  function handlePermissionModeChange(nextPermissionMode: string) {
+    setPermissionMode(nextPermissionMode);
+    if (nextPermissionMode !== session?.permissionMode) updateSessionControls({ permissionMode: nextPermissionMode });
+  }
+
+  function handleEffortChange(nextEffort: string) {
+    setEffort(nextEffort);
+    if (nextEffort !== session?.effort) updateSessionControls({ effort: nextEffort });
+  }
+
+  function handleFastModeChange(nextFastMode: boolean) {
+    setFastMode(nextFastMode);
+    if (nextFastMode !== Boolean(session?.fastMode)) updateSessionControls({ fastMode: nextFastMode });
+  }
+
+  function handlePlanModeChange(nextPlanMode: boolean) {
+    setPlanMode(nextPlanMode);
+    if (nextPlanMode !== Boolean(session?.planMode)) updateSessionControls({ planMode: nextPlanMode });
+  }
+
   return (
     <div className="conversation">
       <div className="messages" ref={listRef} onScroll={onMessageScroll}>
@@ -617,15 +669,15 @@ export function ConversationView(props: {
         agentOptions={agentOptions}
         modelOptions={modelOptions}
         onAgentTypeChange={changeAgentType}
-        onModelChange={setModel}
+        onModelChange={handleModelChange}
         effort={effort}
-        onEffortChange={setEffort}
+        onEffortChange={handleEffortChange}
         permissionMode={permissionMode}
-        onPermissionModeChange={setPermissionMode}
+        onPermissionModeChange={handlePermissionModeChange}
         fastMode={fastMode}
-        onFastModeChange={setFastMode}
+        onFastModeChange={handleFastModeChange}
         planMode={planMode}
-        onPlanModeChange={setPlanMode}
+        onPlanModeChange={handlePlanModeChange}
         conversationSummary={conversationSummary}
         contextSummary={contextSummary}
         usageSummary={usageSummary}

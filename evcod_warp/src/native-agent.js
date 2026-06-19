@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { basename, extname, join, normalize, resolve } from 'node:path';
+import { basename, extname, join, normalize, resolve, sep } from 'node:path';
 import { homedir, platform } from 'node:os';
 import {
   normalizeClaudeTranscriptLine,
@@ -41,7 +41,11 @@ export class NativeAgentController {
     this.projectPath = projectPath;
     this.projectId = projectId;
     this.model = model;
+    this.lastSyncedModel = String(model ?? '').trim() || undefined;
     this.permissionMode = normalizePermissionMode(permissionMode);
+    this.effort = undefined;
+    this.fastMode = false;
+    this.planMode = false;
     this.passthroughArgs = Array.isArray(passthroughArgs) ? passthroughArgs : [];
     this.homeDir = homeDir;
     this.env = env;
@@ -55,6 +59,7 @@ export class NativeAgentController {
     this.turnCompletionWaiters = new Map();
     this.implicitCompletionTimers = new Map();
     this.emitted = new Map();
+    this.ownershipCache = new Map();
     this.fallbackMessageSeq = 0;
     this.transcriptEpoch = 0;
     this.lastKnownSize = 0;
@@ -208,6 +213,14 @@ export class NativeAgentController {
     } else if (event.event === 'agent.cancel.requested') {
       if (this.paneId) await this.core.inputPane(this.paneId, '\x03').catch(() => undefined);
       await this.#completeActiveTurn('canceled').catch(() => undefined);
+    } else if (event.event === 'agent.config.changed') {
+      await this.#applySessionConfigEvent(event.payload);
+    } else if (event.event === 'agent.model.changed') {
+      // The web UI changed the model on a running session: type the provider's
+      // model-switch command into the native TUI so both sides stay in sync.
+      // Only act on web-originated changes (source "launch"/"terminal" are
+      // already reflected by the CLI and must not be re-injected).
+      await this.#applySessionConfigEvent(event.payload, { modelOnly: true });
     }
   }
 
@@ -269,11 +282,72 @@ export class NativeAgentController {
       await this.#rediscoverTranscript();
       return;
     }
+    let grew = true;
+    try {
+      grew = statSync(this.transcriptPath).size !== this.lastKnownSize;
+    } catch {
+      grew = true;
+    }
+    await this.#syncCurrentTranscript();
+    // When the current transcript is idle, the agent may have rotated to a new
+    // file (claude `/clear`, a fresh codex rollout). Follow that file so messages
+    // produced after the rotation are not lost.
+    if (!grew && this.#followRotation()) {
+      await this.#syncCurrentTranscript();
+    }
+  }
+
+  async #syncCurrentTranscript() {
     if (this.agentConfig.transcriptFormat === 'json') {
       await this.#syncJsonTranscript();
     } else {
       await this.#syncJsonlTranscript();
     }
+  }
+
+  // Switch to a newer transcript that belongs to this session. Only files we can
+  // attribute to this agent are eligible: those under a project-scoped search
+  // root, or (codex, whose sessions dir is global) whose session_meta cwd matches
+  // this project. Returns true when the active transcript was switched.
+  #followRotation() {
+    if (this.stopped || !this.agentConfig) return false;
+    let currentMtime = 0;
+    try {
+      currentMtime = statSync(this.transcriptPath).mtimeMs;
+    } catch {
+      currentMtime = 0;
+    }
+    let best;
+    for (const file of snapshotTranscriptFiles(this.agentConfig).values()) {
+      if (file.path === this.transcriptPath || file.mtimeMs <= currentMtime) continue;
+      if (!this.#isOwnedTranscript(file.path)) continue;
+      if (!best || file.mtimeMs > best.mtimeMs) best = file;
+    }
+    if (!best) return false;
+    this.transcriptPath = best.path;
+    this.lastKnownSize = 0;
+    this.lastMessageCount = 0;
+    this.partialLine = '';
+    this.fallbackMessageSeq = 0;
+    this.transcriptEpoch++;
+    return true;
+  }
+
+  #isOwnedTranscript(path) {
+    const cached = this.ownershipCache.get(path);
+    if (cached !== undefined) return cached;
+    let owned = false;
+    for (const root of this.agentConfig.searchRoots ?? []) {
+      if (root.scoped && isPathInside(path, root.dir)) {
+        owned = true;
+        break;
+      }
+    }
+    if (!owned && this.agentType === 'codex') {
+      owned = codexTranscriptCwd(path) === resolve(this.projectPath);
+    }
+    this.ownershipCache.set(path, owned);
+    return owned;
   }
 
   async #rediscoverTranscript() {
@@ -351,6 +425,10 @@ export class NativeAgentController {
       const partKey = messageKey(message, fallbackKey);
       if (this.emitted.has(partKey)) continue;
       this.emitted.set(partKey, true);
+      if (message.kind === 'session_config') {
+        await this.#applyCliSessionConfig(message.payload);
+        continue;
+      }
       if (message.role === 'user') {
         await this.#emitUserMessage(message);
         continue;
@@ -358,6 +436,53 @@ export class NativeAgentController {
       await this.#emitMessage(message);
       if (message.finalizesTurn) await this.#completeActiveTurn('completed');
       else this.#scheduleImplicitCompletionIfReady(message);
+    }
+  }
+
+  // Mirror a CLI-side config change (e.g. codex `/model` typed in the TUI) back
+  // to the core so the web UI's selector follows it. Tagged source "terminal"
+  // so the core does not echo it back as a model-switch keystroke.
+  async #applyCliSessionConfig(config) {
+    const model = String(config?.model ?? '').trim();
+    const permissionMode = config?.permissionMode == null || config?.permissionMode === '' ? '' : normalizePermissionMode(config.permissionMode);
+    const effort = String(config?.effort ?? '').trim();
+    const patch = { configSource: 'terminal' };
+    if (model && model !== this.lastSyncedModel) {
+      this.lastSyncedModel = model;
+      patch.model = model;
+    }
+    if (permissionMode && permissionMode !== this.permissionMode) {
+      this.permissionMode = permissionMode;
+      patch.permissionMode = permissionMode;
+    }
+    if (effort && effort !== this.effort) {
+      this.effort = effort;
+      patch.effort = effort;
+    }
+    if (Object.keys(patch).length === 1 || !this.session?.id) return;
+    if (typeof this.core.updateSession !== 'function') return;
+    this.session = await this.core.updateSession(this.session.id, patch).catch(() => this.session);
+  }
+
+  async #applySessionConfigEvent(config, { modelOnly = false } = {}) {
+    const source = String(config?.source ?? 'web');
+    const model = String(config?.model ?? '').trim();
+    const permissionMode = config?.permissionMode == null || config?.permissionMode === '' ? '' : normalizePermissionMode(config.permissionMode);
+    const effort = String(config?.effort ?? '').trim();
+    const shouldSwitchModel = source === 'web' && model && model !== this.lastSyncedModel;
+    if (model) {
+      this.model = model;
+      this.lastSyncedModel = model;
+    }
+    if (!modelOnly) {
+      if (permissionMode) this.permissionMode = permissionMode;
+      if (effort) this.effort = effort;
+      if (typeof config?.fastMode === 'boolean') this.fastMode = config.fastMode;
+      if (typeof config?.planMode === 'boolean') this.planMode = config.planMode;
+    }
+    if (shouldSwitchModel && this.paneId) {
+      const input = nativeModelSwitchInput(this.agentType, model);
+      if (input) await this.core.inputPane(this.paneId, input).catch(() => undefined);
     }
   }
 
@@ -538,7 +663,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
         command: env.EVCOD_CLAUDE_BIN ?? env.CLAUDE_BIN ?? 'claude',
         args: [...permissionArgs, ...modelArgs, '--add-dir', projectPath, ...extraArgs],
         ensureDirs: [transcriptDir],
-        searchRoots: [{ dir: transcriptDir, recursive: false }],
+        searchRoots: [{ dir: transcriptDir, recursive: false, scoped: true }],
         extensions: ['.jsonl'],
         transcriptFormat: 'jsonl',
         parseTranscriptLine: normalizeClaudeTranscriptLine,
@@ -554,7 +679,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
         command: env.EVCOD_CODEX_BIN ?? env.CODEX_BIN ?? 'codex',
         args: [...modelArgs, ...extraArgs],
         ensureDirs: [transcriptDir],
-        searchRoots: [{ dir: transcriptDir, recursive: true }],
+        searchRoots: [{ dir: transcriptDir, recursive: true, scoped: false }],
         extensions: ['.jsonl'],
         transcriptFormat: 'jsonl',
         parseTranscriptLine: normalizeCodexTranscriptLine,
@@ -572,8 +697,8 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
         args: [...modelArgs, ...extraArgs],
         ensureDirs: [projectChatDir],
         searchRoots: [
-          { dir: projectChatDir, recursive: false },
-          { dir: join(geminiRoot, 'tmp'), recursive: true },
+          { dir: projectChatDir, recursive: false, scoped: true },
+          { dir: join(geminiRoot, 'tmp'), recursive: true, scoped: false },
         ],
         extensions: ['.json'],
         transcriptFormat: 'json',
@@ -589,7 +714,7 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
         command: env.EVCOD_QWEN_BIN ?? env.QWEN_BIN ?? 'qwen',
         args: [...modelArgs, ...extraArgs],
         ensureDirs: [transcriptDir],
-        searchRoots: [{ dir: transcriptDir, recursive: false }],
+        searchRoots: [{ dir: transcriptDir, recursive: false, scoped: true }],
         extensions: ['.jsonl'],
         transcriptFormat: 'jsonl',
         parseTranscriptLine: normalizeQwenTranscriptLine,
@@ -601,6 +726,19 @@ export function getAgentConfig(agentType, projectPath, { homeDir = homedir(), en
     default:
       return null;
   }
+}
+
+// Keystrokes that switch the active model inside a native agent TUI. Best-effort
+// and consistent with how prompts/permissions are injected: claude/codex/gemini/
+// qwen all expose a `/model <id>` slash command in their interactive UI.
+export function nativeModelSwitchInput(agentType, model) {
+  const trimmed = String(model ?? '').trim();
+  if (!trimmed) return '';
+  const normalized = String(agentType ?? '').toLowerCase();
+  if (['claude', 'codex', 'gemini', 'qwen'].includes(normalized)) {
+    return terminalSubmit(`/model ${trimmed}`);
+  }
+  return '';
 }
 
 function nativeModelArgs(agentType, model) {
@@ -618,7 +756,38 @@ function nativeModelArgs(agentType, model) {
 }
 
 export function encodeProjectPath(path) {
-  return resolve(path).replace(/[^a-zA-Z0-9]/g, '-');
+  const raw = String(path ?? '');
+  const absolute = /^[a-zA-Z]:[\\/]/.test(raw) ? raw : resolve(raw);
+  return absolute.replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+function isPathInside(path, dir) {
+  const base = resolve(dir);
+  const target = resolve(path);
+  return target === base || target.startsWith(base + sep);
+}
+
+// Read the cwd a codex rollout was started in (recorded in its session_meta
+// record) so a globally-stored rollout can be attributed to a project.
+function codexTranscriptCwd(path) {
+  try {
+    for (const raw of readFileSync(path, 'utf8').split(/\r?\n/)) {
+      if (!raw.trim()) continue;
+      let record;
+      try {
+        record = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      const cwd = record?.payload?.cwd ?? record?.cwd;
+      if (record?.type === 'session_meta' || cwd) {
+        return cwd ? resolve(String(cwd)) : '';
+      }
+    }
+  } catch {
+    // Unreadable file: treat as unattributable.
+  }
+  return '';
 }
 
 function snapshotTranscriptFiles(config) {
@@ -706,8 +875,19 @@ function agentPromptFromMessage(message, payload) {
   return String(payload?.agentContent ?? message?.payload?.agentContent ?? message?.content ?? '');
 }
 
+// Inject a chat prompt into a native agent's TUI and submit it. A bare CR
+// submits the current input, so a multi-line prompt sent as "a\rb\r" would be
+// submitted line-by-line (splitting one prompt into several and breaking the
+// web-echo dedup). Modern agent TUIs (claude/codex/gemini/qwen) enable
+// bracketed paste, so wrap multi-line text in paste markers — newlines inside a
+// paste are treated as literal newlines — then send a single trailing CR to
+// submit the whole prompt at once. Single-line prompts keep the simple path.
 function terminalSubmit(value) {
-  return `${String(value ?? '').replace(/\r?\n/g, '\r')}\r`;
+  const text = String(value ?? '');
+  if (/[\r\n]/.test(text)) {
+    return `\x1b[200~${text.replace(/\r\n/g, '\n')}\x1b[201~\r`;
+  }
+  return `${text}\r`;
 }
 
 function nativePermissionResponseInput(agentType, { response, allow, permission = {} } = {}) {

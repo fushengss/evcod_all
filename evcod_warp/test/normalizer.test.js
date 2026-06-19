@@ -259,14 +259,14 @@ test('normalizes Codex TodoWrite function calls as todo lists', () => {
 });
 
 test('normalizes Codex rollout transcript records', () => {
+  // Codex mirrors each user prompt as both an event_msg/user_message and a
+  // durable response_item; only the response_item is mirrored to avoid duplicates.
   const user = normalizeCodexTranscriptLine({
     type: 'event_msg',
     timestamp: 'u1',
     payload: { type: 'user_message', message: 'typed in codex tui', images: [], local_images: [], text_elements: [] },
   });
-  assert.equal(user[0].role, 'user');
-  assert.equal(user[0].kind, 'text');
-  assert.equal(user[0].content, 'typed in codex tui');
+  assert.deepEqual(user, []);
 
   const responseUser = normalizeCodexTranscriptLine({
     type: 'response_item',
@@ -306,15 +306,15 @@ test('normalizes Codex rollout transcript records', () => {
   assert.equal(complete[0].finalizesTurn, true);
 });
 
-test('normalizes Codex event_msg assistant records from transcripts', () => {
+test('ignores duplicate Codex event_msg messages but keeps reasoning and errors', () => {
+  // agent_message duplicates the durable response_item assistant message, so it
+  // is ignored to avoid double-mirroring every reply into the web chat.
   const text = normalizeCodexTranscriptLine({
     type: 'event_msg',
     timestamp: 'a1',
     payload: { type: 'agent_message', message: 'assistant event text' },
   });
-  assert.equal(text[0].role, 'assistant');
-  assert.equal(text[0].kind, 'text');
-  assert.equal(text[0].content, 'assistant event text');
+  assert.deepEqual(text, []);
 
   const reasoning = normalizeCodexTranscriptLine({
     type: 'event_msg',
@@ -330,8 +330,7 @@ test('normalizes Codex event_msg assistant records from transcripts', () => {
     timestamp: 'a2',
     payload: { type: 'assistant_message', message: 'assistant alias text' },
   });
-  assert.equal(assistantAlias[0].kind, 'text');
-  assert.equal(assistantAlias[0].content, 'assistant alias text');
+  assert.deepEqual(assistantAlias, []);
 
   const failed = normalizeCodexTranscriptLine({
     type: 'event_msg',
@@ -341,6 +340,30 @@ test('normalizes Codex event_msg assistant records from transcripts', () => {
   assert.equal(failed[0].kind, 'error');
   assert.equal(failed[0].status, 'failed');
   assert.equal(failed[0].finalizesTurn, true);
+});
+
+test('surfaces the Codex active model from turn_context as a session_config signal', () => {
+  const cfg = normalizeCodexTranscriptLine({
+    type: 'turn_context',
+    timestamp: 'tc1',
+    payload: { turn_id: 'turn-1', cwd: '/tmp/project', model: 'gpt-5.5', approval_policy: 'never' },
+  });
+  assert.equal(cfg.length, 1);
+  assert.equal(cfg[0].kind, 'session_config');
+  assert.deepEqual(cfg[0].payload, { model: 'gpt-5.5', permissionMode: 'ask-first' });
+
+  const none = normalizeCodexTranscriptLine({ type: 'turn_context', payload: { turn_id: 'turn-2' } });
+  assert.deepEqual(none, []);
+});
+
+test('surfaces Codex approval and effort from turn_context as session config', () => {
+  const cfg = normalizeCodexTranscriptLine({
+    type: 'turn_context',
+    timestamp: 't1',
+    payload: { turn_id: 'turn-1', approval_policy: 'never', reasoning_effort: 'medium' },
+  });
+  assert.equal(cfg[0].kind, 'session_config');
+  assert.deepEqual(cfg[0].payload, { permissionMode: 'ask-first', effort: 'medium' });
 });
 
 test('ignores synthetic Codex user context records', () => {

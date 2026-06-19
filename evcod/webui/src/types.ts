@@ -163,6 +163,11 @@ export type AgentSession = {
   conversationId: string;
   paneId?: string;
   agentType: string;
+  model?: string;
+  permissionMode?: string;
+  effort?: string;
+  fastMode?: boolean;
+  planMode?: boolean;
   status: string;
   statusReason?: string;
   providerSessionId?: string;

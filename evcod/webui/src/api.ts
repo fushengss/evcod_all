@@ -507,14 +507,19 @@ export class CoreApi {
     });
   }
 
-  launchAgent(input: { conversationId: string; paneId: string; agentType: string; model?: string; permissionMode?: string }) {
+  launchAgent(input: { conversationId: string; paneId: string; agentType: string; model?: string; permissionMode?: string; effort?: string; fastMode?: boolean; planMode?: boolean }) {
     return this.request<{ session: AgentSession; command: string }>('/api/agent/launch', {
       method: 'POST',
       body: JSON.stringify(input),
     });
   }
 
-  updateAgentSession(id: string, patch: Partial<Pick<AgentSession, 'paneId' | 'agentType' | 'status' | 'statusReason' | 'providerSessionId'>>) {
+  updateAgentSession(
+    id: string,
+    patch: Partial<Pick<AgentSession, 'paneId' | 'agentType' | 'status' | 'statusReason' | 'providerSessionId' | 'model' | 'permissionMode' | 'effort' | 'fastMode' | 'planMode'>> & {
+      configSource?: 'web' | 'terminal' | 'launch';
+    },
+  ) {
     return this.request<AgentSession>(`/api/agent/sessions/${id}`, {
       method: 'PUT',
       body: JSON.stringify(patch),
